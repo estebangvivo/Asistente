@@ -31,6 +31,7 @@ from database import db
 from google_auth import ping, token_status
 from messaging import escape, send_html
 from scheduler import expense_keyboard, get_engine, is_quiet, toggle_quiet
+from tenant import current_profile, is_owner, use_user
 from timefmt import (
     end_of_day,
     start_of_day,
@@ -44,6 +45,7 @@ from timefmt import (
     uptime_text,
 )
 from tools import calendar_tool
+from tools.cash_tool import accept_pasted_token, find_token, strip_token
 from tools.expenses_tool import add_expense, get_expenses_summary
 from tools.notes_tool import recent_notes
 from tools.tasks_tool import complete_task, reschedule_task
@@ -52,7 +54,32 @@ logger = logging.getLogger("jarvis.telegram")
 
 _agent = JarvisAgent()
 _MAX_MEDIA = 15 * 1024 * 1024
-_PRIVATE_USER = filters.ChatType.PRIVATE & filters.User(user_id=settings.allowed_user_id)
+_PRIVATE = filters.ChatType.PRIVATE
+
+
+def _guarded(callback):
+    async def inner(update: Update, context: ContextTypes.DEFAULT_TYPE):
+        if not await _bind(update):
+            return None
+        return await callback(update, context)
+
+    return inner
+
+
+async def _bind(update: Update) -> bool:
+    user = update.effective_user
+    chat = update.effective_chat
+    if user is None or chat is None or chat.type != "private":
+        return False
+    row = await db.get_user(user.id)
+    if row is None:
+        if update.callback_query:
+            await update.callback_query.answer("No autorizado", show_alert=True)
+        elif update.message:
+            await update.message.reply_text("Este asistente es privado.")
+        return False
+    use_user(int(row["telegram_id"]), row)
+    return True
 
 _VOICE_HINT = (
     "El usuario mandó una nota de voz en audio/ogg. "
@@ -63,10 +90,12 @@ _VOICE_HINT = (
 _FILE_HINT = (
     "El usuario mandó una imagen o un PDF. El archivo va adjunto junto con el texto.\n"
     "Leé solo lo que está escrito.\n"
-    "Si es un ticket, factura, transferencia o comprobante, registralo con add_expense: "
+    "Si es un ticket, factura, transferencia o comprobante de todos los días, registralo con add_expense: "
     "monto, moneda ARS o USD, categoría (comida, servicios, auto, hogar, software o varios), "
     "descripción corta y la fecha visible en date_iso con offset -03:00. "
     "Si la categoría no es obvia, usá varios. Si no hay fecha, no inventes una.\n"
+    "Si el comprobante es un gasto o un cobro de una obra, usá add_cash_movement con project "
+    "(código o nombre). No uses add_expense ni la palabra varios.\n"
     "Si es un flyer o una invitación con fecha y hora, agendalo con create_event "
     "después de revisar disponibilidad. Si falta la hora, preguntá una sola cosa.\n"
     "Si hay un teléfono o un mail de una persona, usá save_contact.\n"
@@ -76,29 +105,23 @@ _FILE_HINT = (
 
 
 def register(application: Application) -> None:
-    application.add_handler(CommandHandler("start", cmd_start, filters=_PRIVATE_USER))
-    application.add_handler(CommandHandler("hoy", cmd_hoy, filters=_PRIVATE_USER))
-    application.add_handler(CommandHandler("tareas", cmd_tareas, filters=_PRIVATE_USER))
-    application.add_handler(CommandHandler("notas", cmd_notas, filters=_PRIVATE_USER))
-    application.add_handler(CommandHandler("gastos", cmd_gastos, filters=_PRIVATE_USER))
-    application.add_handler(CommandHandler("semana", cmd_semana, filters=_PRIVATE_USER))
-    application.add_handler(CommandHandler("exportar", cmd_exportar, filters=_PRIVATE_USER))
-    application.add_handler(CommandHandler("silencio", cmd_silencio, filters=_PRIVATE_USER))
-    application.add_handler(CommandHandler("estado", cmd_estado, filters=_PRIVATE_USER))
-    application.add_handler(CommandHandler("test_briefing", cmd_test_briefing, filters=_PRIVATE_USER))
-    application.add_handler(MessageHandler(_PRIVATE_USER & filters.VOICE, on_voice))
-    application.add_handler(MessageHandler(_PRIVATE_USER & filters.AUDIO, on_audio))
-    application.add_handler(MessageHandler(_PRIVATE_USER & filters.PHOTO, on_photo))
-    application.add_handler(MessageHandler(_PRIVATE_USER & filters.Document.ALL, on_document))
-    application.add_handler(MessageHandler(_PRIVATE_USER & filters.TEXT & ~filters.COMMAND, on_text))
-    application.add_handler(MessageHandler(_PRIVATE_USER & filters.COMMAND, on_unknown))
-    application.add_handler(
-        MessageHandler(
-            filters.ChatType.PRIVATE & ~filters.User(user_id=settings.allowed_user_id),
-            on_rejected,
-        )
-    )
-    application.add_handler(CallbackQueryHandler(on_callback, pattern=r"^(tc|ts|tm|ea|es|em|ok|no|ra|gx):"))
+    application.add_handler(CommandHandler("start", _guarded(cmd_start), filters=_PRIVATE))
+    application.add_handler(CommandHandler("hoy", _guarded(cmd_hoy), filters=_PRIVATE))
+    application.add_handler(CommandHandler("tareas", _guarded(cmd_tareas), filters=_PRIVATE))
+    application.add_handler(CommandHandler("notas", _guarded(cmd_notas), filters=_PRIVATE))
+    application.add_handler(CommandHandler("gastos", _guarded(cmd_gastos), filters=_PRIVATE))
+    application.add_handler(CommandHandler("semana", _guarded(cmd_semana), filters=_PRIVATE))
+    application.add_handler(CommandHandler("exportar", _guarded(cmd_exportar), filters=_PRIVATE))
+    application.add_handler(CommandHandler("silencio", _guarded(cmd_silencio), filters=_PRIVATE))
+    application.add_handler(CommandHandler("estado", _guarded(cmd_estado), filters=_PRIVATE))
+    application.add_handler(CommandHandler("test_briefing", _guarded(cmd_test_briefing), filters=_PRIVATE))
+    application.add_handler(MessageHandler(_PRIVATE & filters.VOICE, _guarded(on_voice)))
+    application.add_handler(MessageHandler(_PRIVATE & filters.AUDIO, _guarded(on_audio)))
+    application.add_handler(MessageHandler(_PRIVATE & filters.PHOTO, _guarded(on_photo)))
+    application.add_handler(MessageHandler(_PRIVATE & filters.Document.ALL, _guarded(on_document)))
+    application.add_handler(MessageHandler(_PRIVATE & filters.TEXT & ~filters.COMMAND, _guarded(on_text)))
+    application.add_handler(MessageHandler(_PRIVATE & filters.COMMAND, _guarded(on_unknown)))
+    application.add_handler(CallbackQueryHandler(_guarded(on_callback), pattern=r"^(tc|ts|tm|ea|es|em|ok|no|ra|gx):"))
     application.add_error_handler(on_error)
 
 
@@ -113,16 +136,14 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
         logger.exception("No pude avisar el error al chat")
 
 
-async def on_rejected(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    user = update.effective_user
-    logger.warning("Mensaje de un usuario no autorizado: %s", user.id if user else "?")
-    if update.message:
-        await update.message.reply_text("Este asistente es privado.")
-
-
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    profile = current_profile() or {}
+    bot_name = str(profile.get("assistant_name") or "Jarvis").strip() or "Jarvis"
+    hello = f"{bot_name} en línea."
+    if profile.get("name") and not is_owner():
+        hello = f"Hola {profile['name']}. Soy {bot_name}."
     text = (
-        "<b>Jarvis en línea.</b>\n\n"
+        f"<b>{escape(hello)}</b>\n\n"
         "Escribime como a una persona: agendá, anotá, recordame, mové, buscá.\n"
         "También leo notas de voz, fotos y PDF.\n\n"
         "/hoy — agenda de hoy y tareas que vencen\n"
@@ -142,10 +163,15 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def cmd_hoy(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     current = now()
     start = current.replace(hour=0, minute=0, second=0, microsecond=0)
-    events_result = await calendar_tool.list_events(iso(start), iso(end_of_day(current)))
+    if is_owner():
+        events_result = await calendar_tool.list_events(iso(start), iso(end_of_day(current)))
+    else:
+        events_result = None
     tasks = await db.tasks_open_until(iso(end_of_day(current)))
     lines = [f"<b>Hoy — {escape(format_date(current))}</b>", "", "<b>Agenda</b>"]
-    if not events_result.get("ok"):
+    if events_result is None:
+        lines.append("Tu calendario todavía no está conectado.")
+    elif not events_result.get("ok"):
         lines.append(escape(events_result.get("error") or "No pude leer el calendario."))
     else:
         visible = [event for event in events_result.get("events", []) if not event.get("declined")]
@@ -241,7 +267,10 @@ async def cmd_semana(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     current = now()
     start = start_of_day(current)
     end = end_of_day(start + timedelta(days=6))
-    events_result = await calendar_tool.list_events(iso(start), iso(end))
+    if is_owner():
+        events_result = await calendar_tool.list_events(iso(start), iso(end))
+    else:
+        events_result = {"ok": True, "events": []}
     tasks = await db.tasks_in_window(iso(start), iso(end))
     lines = [f"<b>Semana — {escape(format_date(start))} al {escape(format_date(end))}</b>"]
     if not events_result.get("ok"):
@@ -269,7 +298,7 @@ async def cmd_semana(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             if task_day == key:
                 day_tasks.append(task)
         if not day_events and not day_tasks:
-            lines.append("Libre.")
+            lines.append("Sin tareas." if not is_owner() else "Libre.")
             continue
         for event in day_events:
             where = f" · {escape(event['location'])}" if event.get("location") else ""
@@ -284,10 +313,10 @@ async def cmd_semana(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
 async def cmd_exportar(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     tables = {
-        "tasks": await db.fetchall("SELECT * FROM tasks ORDER BY id"),
-        "notes": await db.fetchall("SELECT * FROM notes ORDER BY id"),
-        "contacts": await db.fetchall("SELECT * FROM contacts ORDER BY id"),
-        "expenses": await db.fetchall("SELECT * FROM expenses ORDER BY id"),
+        "tasks": await db.fetchall("SELECT * FROM tasks WHERE user_id = ? ORDER BY id", (update.effective_user.id,)),
+        "notes": await db.fetchall("SELECT * FROM notes WHERE user_id = ? ORDER BY id", (update.effective_user.id,)),
+        "contacts": await db.fetchall("SELECT * FROM contacts WHERE user_id = ? ORDER BY id", (update.effective_user.id,)),
+        "expenses": await db.fetchall("SELECT * FROM expenses WHERE user_id = ? ORDER BY id", (update.effective_user.id,)),
     }
     blob = BytesIO()
     with zipfile.ZipFile(blob, "w", compression=zipfile.ZIP_DEFLATED) as archive:
@@ -315,7 +344,7 @@ async def cmd_test_briefing(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     await send_html(
         context.bot,
         update.effective_chat.id,
-        "Armo el briefing ahora, con Calendar, Tasks, Gmail y el resumen.",
+        "Armo el briefing ahora." if not is_owner() else "Armo el briefing ahora, con Calendar, Tasks, Gmail y el resumen.",
     )
     try:
         await engine.run_briefing_now()
@@ -332,11 +361,15 @@ async def cmd_estado(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     await context.bot.send_chat_action(chat_id=update.effective_chat.id, action=ChatAction.TYPING)
     started = context.application.bot_data.get("started_at")
     uptime = uptime_text(started) if started else "recién arrancado"
-    try:
-        google = await asyncio.wait_for(asyncio.to_thread(ping), timeout=25)
-    except TimeoutError:
-        google = {"calendar": "sin respuesta", "tasks": "sin respuesta", "gmail": "sin respuesta"}
-    token = token_status()
+    if is_owner():
+        try:
+            google = await asyncio.wait_for(asyncio.to_thread(ping), timeout=25)
+        except TimeoutError:
+            google = {"calendar": "sin respuesta", "tasks": "sin respuesta", "gmail": "sin respuesta"}
+        token = token_status()
+    else:
+        google = {}
+        token = {"state": "sin conectar", "detail": "Esta cuenta todavía no tiene Google."}
     pending = await db.count_pending()
     notes = await db.count_notes()
     contacts = await db.count_contacts()
@@ -384,6 +417,25 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     text = (update.message.text or "").strip()
     if not text:
         return
+    if find_token(text):
+        result = await accept_pasted_token(text)
+        cleaned = strip_token(text)
+        chat_id = update.effective_chat.id
+        if not result.get("ok"):
+            await send_html(context.bot, chat_id, escape(result.get("error") or "No pude guardar el token."))
+            return
+        summary = str(result.get("summary") or "").strip()
+        notice = "Guardé el token de SimpleObra en tu cuenta. Ya podés consultar la caja y anotar movimientos."
+        if summary:
+            notice = notice + "\n" + summary
+        await send_html(context.bot, chat_id, escape(notice))
+        try:
+            await update.message.delete()
+        except Exception:
+            logger.info("No pude borrar el mensaje que traía el token")
+        if not cleaned:
+            return
+        text = cleaned
     await _ask(update, context, text, history_text=text)
 
 
@@ -478,10 +530,6 @@ async def on_unknown(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
 async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
-    user = query.from_user
-    if user is None or user.id != settings.allowed_user_id:
-        await query.answer("No autorizado", show_alert=True)
-        return
     await query.answer()
     try:
         await query.edit_message_reply_markup(reply_markup=None)

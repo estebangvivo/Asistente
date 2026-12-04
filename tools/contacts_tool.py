@@ -84,13 +84,23 @@ async def save_contact(
         changes = {key: value for key, value in incoming.items() if value}
         if changes:
             await db.update_contact(int(existing["id"]), changes)
-        stored = await db.fetchone("SELECT * FROM contacts WHERE id = ?", (existing["id"],))
+        from tenant import current_user_id
+
+        stored = await db.fetchone(
+            "SELECT * FROM contacts WHERE id = ? AND user_id = ?",
+            (existing["id"], current_user_id()),
+        )
         logger.info("Contacto %s actualizado", existing["id"])
         return {"ok": True, "updated": True, "contact": _public(stored or existing)}
     if not any(incoming.values()):
         return {"ok": False, "error": "Pasame al menos un teléfono, mail, empresa o nota."}
     contact_id = await db.insert_contact(name=clean_name, **incoming)
-    stored = await db.fetchone("SELECT * FROM contacts WHERE id = ?", (contact_id,))
+    from tenant import current_user_id
+
+    stored = await db.fetchone(
+        "SELECT * FROM contacts WHERE id = ? AND user_id = ?",
+        (contact_id, current_user_id()),
+    )
     logger.info("Contacto %s guardado", contact_id)
     return {"ok": True, "updated": False, "contact": _public(stored or {"id": contact_id, "name": clean_name, **incoming})}
 

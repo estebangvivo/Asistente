@@ -62,7 +62,11 @@ SPECS: list[dict[str, Any]] = [
     {
         "name": "add_expense",
         "description": (
-            "Registra un gasto. currency es ARS o USD. "
+            "Registra un gasto personal en el cuaderno local de Jarvis. "
+            "No entra a SimpleObra ni al resumen de una obra. "
+            "No lo uses si el gasto es de una obra o tiene que verse en pagado/costo u órdenes de pago: "
+            "no hay forma de imputarlo y no hay que decir que quedó en SimpleObra. "
+            "currency es ARS o USD. "
             "category es comida, servicios, auto, hogar, software o varios. "
             "date_iso es la fecha del comprobante; si no viene, usa hoy."
         ),
@@ -194,6 +198,12 @@ async def add_expense(
     logger.info("Gasto %s guardado", expense_id)
     return {
         "ok": True,
+        "stored_in": "gastos_personales",
+        "simpleobra": False,
+        "note": (
+            "Quedó solo en los gastos personales de Jarvis. "
+            "No está en SimpleObra ni en el resumen de una obra."
+        ),
         "expense": {
             "id": expense_id,
             "amount": round(value, 2),

@@ -209,7 +209,9 @@ async def add_task(
         priority=priority,
     )
     warning = None
-    if as_bool(sync_google_tasks, True):
+    from tenant import is_owner
+
+    if as_bool(sync_google_tasks, True) and is_owner():
         notes = (
             f"Categoría: {category}\n"
             f"Prioridad: {priority}\n"

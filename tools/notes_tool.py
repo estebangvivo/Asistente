@@ -74,7 +74,12 @@ async def save_note(content: str, tags: list[str] | str | None = None) -> dict[s
         "tags": normalized,
         "created_at": None,
     }
-    stored = await db.fetchone("SELECT * FROM notes WHERE id = ?", (note_id,))
+    from tenant import current_user_id
+
+    stored = await db.fetchone(
+        "SELECT * FROM notes WHERE id = ? AND user_id = ?",
+        (note_id, current_user_id()),
+    )
     return {"ok": True, "note": _public(stored or note)}
 
 

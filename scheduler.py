@@ -39,6 +39,7 @@ from config import (
 )
 from database import db
 from messaging import escape, send_html
+from tenant import current_user_id, is_owner, reset_user, use_user
 from timefmt import (
     end_of_day,
     format_datetime,
@@ -101,17 +102,15 @@ class ProactiveEngine:
     async def start(self) -> None:
         global _engine
         _engine = self
-        raw = await db.get_preference("briefing_time", DEFAULT_BRIEFING_TIME)
-        hour, minute = parse_hhmm(raw or DEFAULT_BRIEFING_TIME)
         tz = settings.timezone
         self.scheduler.add_job(
             self.briefing,
-            CronTrigger(hour=hour, minute=minute, timezone=tz),
+            CronTrigger(hour="5-11", minute="0,15,30,45", timezone=tz),
             id="briefing",
             replace_existing=True,
             coalesce=True,
             max_instances=1,
-            misfire_grace_time=3 * 3600,
+            misfire_grace_time=20 * 60,
         )
         slots = heartbeat_slots()
         self.scheduler.add_job(
@@ -162,26 +161,29 @@ class ProactiveEngine:
             logger.info("Scheduler detenido")
 
     def reschedule_briefing(self, hour: int, minute: int) -> None:
-        if self.scheduler.get_job("briefing") is None:
-            return
-        self.scheduler.reschedule_job(
-            "briefing",
-            trigger=CronTrigger(hour=hour, minute=minute, timezone=settings.timezone),
-        )
-        job = self.scheduler.get_job("briefing")
-        logger.info("Briefing reprogramado → %s", job.next_run_time if job else "?")
+        logger.info("El briefing de esta persona queda a las %02d:%02d", hour, minute)
+
+    async def _for_each_user(self, func: object) -> None:
+        for user in await db.list_active_users():
+            tokens = use_user(int(user["telegram_id"]), user)
+            try:
+                await func()  # type: ignore[operator]
+            except Exception:
+                logger.exception("Falló una tarea para %s", user["telegram_id"])
+            finally:
+                reset_user(tokens)
 
     async def briefing(self) -> None:
-        await self._guard("briefing", self._briefing)
+        await self._guard("briefing", self._briefing_due)
 
     async def heartbeat(self) -> None:
         await self._guard("heartbeat", self._heartbeat)
 
     async def proposal(self) -> None:
-        await self._guard("proposal", self._proposal)
+        await self._guard("proposal", lambda: self._for_each_user(self._proposal))
 
     async def evening(self) -> None:
-        await self._guard("evening", self._evening)
+        await self._guard("evening", lambda: self._for_each_user(self._evening))
 
     async def backup(self) -> None:
         await self._guard("backup", self._backup)
@@ -218,7 +220,7 @@ class ProactiveEngine:
             if item.get("summary"):
                 lines.append(escape(item["summary"]))
             try:
-                await send_html(self.bot, settings.allowed_user_id, "\n".join(lines))
+                await send_html(self.bot, current_user_id(), "\n".join(lines))
             except Exception:
                 await db.release_notification(key)
                 logger.exception("No pude avisar el agente %s", item["agent_id"])
@@ -265,6 +267,25 @@ class ProactiveEngine:
     async def run_briefing_now(self) -> None:
         await self._briefing(respect_quiet=False)
 
+    async def _briefing_due(self) -> None:
+        current = now()
+        for user in await db.list_active_users():
+            tokens = use_user(int(user["telegram_id"]), user)
+            try:
+                if await is_quiet():
+                    continue
+                raw = await db.get_preference("briefing_time", DEFAULT_BRIEFING_TIME)
+                hour, minute = parse_hhmm(raw or DEFAULT_BRIEFING_TIME)
+                target = current.replace(hour=hour, minute=minute, second=0, microsecond=0)
+                if current < target or current - target > timedelta(hours=3):
+                    continue
+                key = f"briefing:{current.strftime('%Y-%m-%d')}"
+                if not await db.claim_notification(key, "briefing", str(user["telegram_id"])):
+                    continue
+                await self._briefing(respect_quiet=False)
+            finally:
+                reset_user(tokens)
+
     async def _briefing(self, respect_quiet: bool = True) -> None:
         if respect_quiet and await is_quiet():
             logger.info("Briefing omitido: modo silencio")
@@ -293,15 +314,19 @@ class ProactiveEngine:
             if isinstance(mail, dict) and mail.get("receipt")
         ]
         markup = await expense_keyboard(receipts)
-        await send_html(self.bot, settings.allowed_user_id, body, reply_markup=markup)
-        logger.info("Briefing enviado")
+        await send_html(self.bot, current_user_id(), body, reply_markup=markup)
+        logger.info("Briefing enviado a %s", current_user_id())
 
     async def _collect_day(self) -> dict:
         current = now()
         start = start_of_day(current)
         end = end_of_day(current)
-        events_result = await calendar_tool.list_events(iso(start), iso(end))
-        emails_result = await gmail_tool.get_recent_important_emails(hours_back=14, max_results=8)
+        if is_owner():
+            events_result = await calendar_tool.list_events(iso(start), iso(end))
+            emails_result = await gmail_tool.get_recent_important_emails(hours_back=14, max_results=8)
+        else:
+            events_result = {"ok": True, "events": []}
+            emails_result = {"ok": True, "emails": []}
         weather = await weather_tool.today_forecast()
         open_tasks = await db.tasks_open_until(iso(end))
         overdue: list[dict] = []
@@ -336,8 +361,16 @@ class ProactiveEngine:
         }
 
     async def _heartbeat(self) -> None:
-        await self._warn_server()
-        await self._poll_cursor_agents()
+        owner = await db.get_user(settings.allowed_user_id)
+        tokens = use_user(settings.allowed_user_id, owner)
+        try:
+            await self._warn_server()
+            await self._poll_cursor_agents()
+        finally:
+            reset_user(tokens)
+        await self._for_each_user(self._radar)
+
+    async def _radar(self) -> None:
         if await is_quiet():
             logger.info("Radar omitido: modo silencio")
             return
@@ -359,7 +392,7 @@ class ProactiveEngine:
             try:
                 await send_html(
                     self.bot,
-                    settings.allowed_user_id,
+                    current_user_id(),
                     alert.text,
                     reply_markup=alert.markup,
                 )
@@ -390,7 +423,7 @@ class ProactiveEngine:
         try:
             await send_html(
                 self.bot,
-                settings.allowed_user_id,
+                current_user_id(),
                 f"<b>Una cosa</b>\n\n{escape(text)}",
             )
             await db.add_chat("model", text)
@@ -427,7 +460,10 @@ class ProactiveEngine:
         alerts: list[_Alert] = []
         window_start = current - timedelta(minutes=15)
         window_end = current + timedelta(minutes=HEARTBEAT_EVENT_MINUTES)
-        events_result = await calendar_tool.list_events(iso(window_start), iso(window_end))
+        if is_owner():
+            events_result = await calendar_tool.list_events(iso(window_start), iso(window_end))
+        else:
+            events_result = {"ok": True, "events": []}
         if events_result.get("reauth"):
             await self._warn_reauth()
         for event in events_result.get("events") or []:
@@ -504,7 +540,7 @@ class ProactiveEngine:
         if not tasks:
             await send_html(
                 self.bot,
-                settings.allowed_user_id,
+                current_user_id(),
                 f"<b>Cierre del día</b>\n{escape(format_datetime(now()))}\n\nNo quedaron tareas pendientes para hoy.",
             )
             logger.info("Cierre enviado (sin pendientes)")
@@ -532,7 +568,7 @@ class ProactiveEngine:
         markup = InlineKeyboardMarkup(
             [[InlineKeyboardButton("📅 Reprogramar todo para mañana 09:00", callback_data=f"ra:{token}")]]
         )
-        await send_html(self.bot, settings.allowed_user_id, "\n".join(lines), reply_markup=markup)
+        await send_html(self.bot, current_user_id(), "\n".join(lines), reply_markup=markup)
         logger.info("Cierre enviado con %s tareas", len(tasks))
 
     async def _backup(self) -> None:

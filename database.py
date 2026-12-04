@@ -13,12 +13,23 @@ from config import (
     DB_PATH,
     DEFAULT_BRIEFING_TIME,
     NOTIFICATION_RETENTION_DAYS,
+    settings,
 )
 from timefmt import iso, like_pattern, now, start_of_day
 
 logger = logging.getLogger("jarvis.db")
 
 _SCHEMA = """
+CREATE TABLE IF NOT EXISTS users (
+    telegram_id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    personality TEXT NOT NULL DEFAULT '',
+    assistant_name TEXT NOT NULL DEFAULT 'Jarvis',
+    role TEXT NOT NULL DEFAULT 'member',
+    active INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS tasks (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     title TEXT NOT NULL,
@@ -134,11 +145,11 @@ CREATE TRIGGER IF NOT EXISTS notes_ai AFTER INSERT ON notes BEGIN
 END;
 
 CREATE TRIGGER IF NOT EXISTS notes_ad AFTER DELETE ON notes BEGIN
-    INSERT INTO notes_fts(notes_fts, rowid) VALUES ('delete', old.id);
+    DELETE FROM notes_fts WHERE rowid = old.id;
 END;
 
 CREATE TRIGGER IF NOT EXISTS notes_au AFTER UPDATE ON notes BEGIN
-    INSERT INTO notes_fts(notes_fts, rowid) VALUES ('delete', old.id);
+    DELETE FROM notes_fts WHERE rowid = old.id;
     INSERT INTO notes_fts(rowid, content, tags)
     VALUES (new.id, new.content, new.tags);
 END;
@@ -194,8 +205,106 @@ class Database:
             except Exception:
                 logger.warning("FTS5 no está disponible. La búsqueda de notas usa LIKE.")
                 self.fts_enabled = False
+            await self._isolate_tenants()
             await self.connection.commit()
         await self.seed_preferences()
+
+    async def _has_column(self, table: str, column: str) -> bool:
+        cursor = await self.connection.execute(f"PRAGMA table_info({table})")
+        rows = await cursor.fetchall()
+        await cursor.close()
+        return any(row[1] == column for row in rows)
+
+    async def _isolate_tenants(self) -> None:
+        from tenant import NOE_PERSONALITY, NOE_TELEGRAM_ID
+
+        owner = int(settings.allowed_user_id)
+        for table in ("tasks", "notes", "contacts", "expenses", "chat_history"):
+            if not await self._has_column(table, "user_id"):
+                await self.connection.execute(
+                    f"ALTER TABLE {table} ADD COLUMN user_id INTEGER NOT NULL DEFAULT {owner}"
+                )
+        if not await self._has_column("user_preferences", "user_id"):
+            await self.connection.executescript(
+                f"""
+                CREATE TABLE user_preferences_v2 (
+                    user_id INTEGER NOT NULL,
+                    key TEXT NOT NULL,
+                    value TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (user_id, key)
+                );
+                INSERT INTO user_preferences_v2 (user_id, key, value, updated_at)
+                SELECT {owner}, key, value, updated_at FROM user_preferences;
+                DROP TABLE user_preferences;
+                ALTER TABLE user_preferences_v2 RENAME TO user_preferences;
+                """
+            )
+        if not await self._has_column("users", "assistant_name"):
+            await self.connection.execute(
+                "ALTER TABLE users ADD COLUMN assistant_name TEXT NOT NULL DEFAULT 'Jarvis'"
+            )
+        stamp = iso(now())
+        await self.connection.execute(
+            """
+            INSERT OR IGNORE INTO users (
+                telegram_id, name, personality, assistant_name, role, active, created_at
+            )
+            VALUES (?, 'Tebi', '', 'Jarvis', 'owner', 1, ?)
+            """,
+            (owner, stamp),
+        )
+        await self.connection.execute(
+            """
+            INSERT OR IGNORE INTO users (
+                telegram_id, name, personality, assistant_name, role, active, created_at
+            )
+            VALUES (?, 'Noe', ?, 'Pupexia', 'member', 1, ?)
+            """,
+            (NOE_TELEGRAM_ID, NOE_PERSONALITY, stamp),
+        )
+        await self.connection.execute(
+            """
+            UPDATE users
+            SET personality = ?, assistant_name = 'Pupexia'
+            WHERE telegram_id = ?
+            """,
+            (NOE_PERSONALITY, NOE_TELEGRAM_ID),
+        )
+        await self.connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_tasks_user ON tasks(user_id, status, due_datetime)"
+        )
+        await self.connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_notes_user ON notes(user_id, id)"
+        )
+        await self.connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_chat_user ON chat_history(user_id, id)"
+        )
+        cursor = await self.connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'notes_fts'"
+        )
+        has_fts = await cursor.fetchone()
+        await cursor.close()
+        if has_fts:
+            await self.connection.executescript(
+                """
+                DROP TRIGGER IF EXISTS notes_ad;
+                DROP TRIGGER IF EXISTS notes_au;
+                CREATE TRIGGER notes_ad AFTER DELETE ON notes BEGIN
+                    DELETE FROM notes_fts WHERE rowid = old.id;
+                END;
+                CREATE TRIGGER notes_au AFTER UPDATE ON notes BEGIN
+                    DELETE FROM notes_fts WHERE rowid = old.id;
+                    INSERT INTO notes_fts(rowid, content, tags)
+                    VALUES (new.id, new.content, new.tags);
+                END;
+                """
+            )
+
+    def _uid(self) -> int:
+        from tenant import current_user_id
+
+        return current_user_id()
 
     async def seed_preferences(self) -> None:
         defaults = {
@@ -205,15 +314,39 @@ class Database:
         }
         stamp = iso(now())
         async with self._lock:
-            for key, value in defaults.items():
-                await self.connection.execute(
-                    """
-                    INSERT OR IGNORE INTO user_preferences (key, value, updated_at)
-                    VALUES (?, ?, ?)
-                    """,
-                    (key, value, stamp),
-                )
+            cursor = await self.connection.execute("SELECT telegram_id FROM users WHERE active = 1")
+            people = await cursor.fetchall()
+            await cursor.close()
+            for person in people:
+                for key, value in defaults.items():
+                    await self.connection.execute(
+                        """
+                        INSERT OR IGNORE INTO user_preferences (user_id, key, value, updated_at)
+                        VALUES (?, ?, ?, ?)
+                        """,
+                        (int(person["telegram_id"]), key, value, stamp),
+                    )
             await self.connection.commit()
+
+    async def list_active_users(self) -> list[dict[str, Any]]:
+        return await self.fetchall(
+            """
+            SELECT telegram_id, name, personality, assistant_name, role, active
+            FROM users
+            WHERE active = 1
+            ORDER BY telegram_id
+            """
+        )
+
+    async def get_user(self, telegram_id: int) -> dict[str, Any] | None:
+        return await self.fetchone(
+            """
+            SELECT telegram_id, name, personality, assistant_name, role, active
+            FROM users
+            WHERE telegram_id = ? AND active = 1
+            """,
+            (telegram_id,),
+        )
 
     async def fetchall(self, sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
         async with self._lock:
@@ -252,28 +385,31 @@ class Database:
             """
             INSERT INTO tasks (
                 title, category, due_datetime, recurrence, priority, status,
-                google_task_id, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?)
+                google_task_id, created_at, updated_at, user_id
+            ) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)
             """,
-            (title, category, due_datetime, recurrence, priority, google_task_id, stamp, stamp),
+            (title, category, due_datetime, recurrence, priority, google_task_id, stamp, stamp, self._uid()),
         )
 
     async def set_google_task_id(self, task_id: int, google_task_id: str) -> None:
         await self.execute(
-            "UPDATE tasks SET google_task_id = ?, updated_at = ? WHERE id = ?",
-            (google_task_id, iso(now()), task_id),
+            "UPDATE tasks SET google_task_id = ?, updated_at = ? WHERE id = ? AND user_id = ?",
+            (google_task_id, iso(now()), task_id, self._uid()),
         )
 
     async def get_task(self, task_id: int) -> dict[str, Any] | None:
-        return await self.fetchone("SELECT * FROM tasks WHERE id = ?", (task_id,))
+        return await self.fetchone(
+            "SELECT * FROM tasks WHERE id = ? AND user_id = ?",
+            (task_id, self._uid()),
+        )
 
     async def get_tasks_by_ids(self, task_ids: list[int]) -> list[dict[str, Any]]:
         if not task_ids:
             return []
         placeholders = ",".join("?" for _ in task_ids)
         return await self.fetchall(
-            f"SELECT * FROM tasks WHERE id IN ({placeholders}) ORDER BY id ASC",
-            tuple(task_ids),
+            f"SELECT * FROM tasks WHERE user_id = ? AND id IN ({placeholders}) ORDER BY id ASC",
+            (self._uid(), *task_ids),
         )
 
     async def list_tasks(
@@ -283,8 +419,8 @@ class Database:
         category: str | None = None,
         limit: int = 30,
     ) -> list[dict[str, Any]]:
-        clauses: list[str] = []
-        params: list[Any] = []
+        clauses: list[str] = ["user_id = ?"]
+        params: list[Any] = [self._uid()]
         if status and status != "all":
             if status == "overdue":
                 clauses.append("status = 'pending'")
@@ -315,7 +451,8 @@ class Database:
 
     async def count_pending(self) -> int:
         row = await self.fetchone(
-            "SELECT COUNT(*) AS total FROM tasks WHERE status = 'pending'"
+            "SELECT COUNT(*) AS total FROM tasks WHERE user_id = ? AND status = 'pending'",
+            (self._uid(),),
         )
         return int(row["total"]) if row else 0
 
@@ -325,9 +462,9 @@ class Database:
             """
             UPDATE tasks
             SET status = 'completed', completed_at = ?, updated_at = ?
-            WHERE id = ? AND status = 'pending'
+            WHERE id = ? AND user_id = ? AND status = 'pending'
             """,
-            (stamp, stamp, task_id),
+            (stamp, stamp, task_id, self._uid()),
         )
 
     async def cancel_tasks(self, task_ids: list[int]) -> list[dict[str, Any]]:
@@ -342,9 +479,9 @@ class Database:
             f"""
             UPDATE tasks
             SET status = 'cancelled', updated_at = ?
-            WHERE id IN ({placeholders}) AND status = 'pending'
+            WHERE user_id = ? AND id IN ({placeholders}) AND status = 'pending'
             """,
-            (stamp, *ids),
+            (stamp, self._uid(), *ids),
         )
         return pending
 
@@ -353,22 +490,23 @@ class Database:
             """
             UPDATE tasks
             SET due_datetime = ?, updated_at = ?
-            WHERE id = ? AND status = 'pending'
+            WHERE id = ? AND user_id = ? AND status = 'pending'
             """,
-            (due_datetime, iso(now()), task_id),
+            (due_datetime, iso(now()), task_id, self._uid()),
         )
 
     async def tasks_in_window(self, start_iso: str, end_iso: str) -> list[dict[str, Any]]:
         return await self.fetchall(
             """
             SELECT * FROM tasks
-            WHERE status = 'pending'
+            WHERE user_id = ?
+              AND status = 'pending'
               AND due_datetime IS NOT NULL
               AND due_datetime >= ?
               AND due_datetime <= ?
             ORDER BY due_datetime ASC
             """,
-            (start_iso, end_iso),
+            (self._uid(), start_iso, end_iso),
         )
 
     async def tasks_open_until(self, end_iso: str) -> list[dict[str, Any]]:
@@ -376,38 +514,47 @@ class Database:
         return await self.fetchall(
             """
             SELECT * FROM tasks
-            WHERE status = 'pending'
+            WHERE user_id = ?
+              AND status = 'pending'
               AND due_datetime IS NOT NULL
               AND due_datetime <= ?
             ORDER BY due_datetime ASC
             """,
-            (end_iso,),
+            (self._uid(), end_iso),
         )
 
     async def add_note(self, content: str, tags: str) -> int:
         return await self.execute(
-            "INSERT INTO notes (content, tags, created_at) VALUES (?, ?, ?)",
-            (content, tags, iso(now())),
+            "INSERT INTO notes (content, tags, created_at, user_id) VALUES (?, ?, ?, ?)",
+            (content, tags, iso(now()), self._uid()),
         )
 
     async def list_recent_notes(self, limit: int = 10) -> list[dict[str, Any]]:
         return await self.fetchall(
             """
             SELECT * FROM notes
+            WHERE user_id = ?
             ORDER BY id DESC
             LIMIT ?
             """,
-            (limit,),
+            (self._uid(), limit),
         )
 
     async def count_notes(self) -> int:
-        row = await self.fetchone("SELECT COUNT(*) AS total FROM notes")
+        row = await self.fetchone(
+            "SELECT COUNT(*) AS total FROM notes WHERE user_id = ?",
+            (self._uid(),),
+        )
         return int(row["total"]) if row else 0
 
     async def find_contact_by_name(self, name: str) -> dict[str, Any] | None:
         return await self.fetchone(
-            "SELECT * FROM contacts WHERE name = ? COLLATE NOCASE ORDER BY id DESC LIMIT 1",
-            (name.strip(),),
+            """
+            SELECT * FROM contacts
+            WHERE user_id = ? AND name = ? COLLATE NOCASE
+            ORDER BY id DESC LIMIT 1
+            """,
+            (self._uid(), name.strip()),
         )
 
     async def insert_contact(
@@ -423,10 +570,10 @@ class Database:
         return await self.execute(
             """
             INSERT INTO contacts (
-                name, relation_or_company, phone, email, notes, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                name, relation_or_company, phone, email, notes, created_at, updated_at, user_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (name, relation_or_company, phone, email, notes, stamp, stamp),
+            (name, relation_or_company, phone, email, notes, stamp, stamp, self._uid()),
         )
 
     async def update_contact(self, contact_id: int, fields: dict[str, str]) -> None:
@@ -437,8 +584,8 @@ class Database:
         columns = ", ".join(f"{key} = ?" for key in fields)
         params = list(fields.values()) + [iso(now()), contact_id]
         await self.execute(
-            f"UPDATE contacts SET {columns}, updated_at = ? WHERE id = ?",
-            tuple(params),
+            f"UPDATE contacts SET {columns}, updated_at = ? WHERE id = ? AND user_id = ?",
+            tuple(params + [self._uid()]),
         )
 
     async def search_contacts(self, query: str, limit: int = 15) -> list[dict[str, Any]]:
@@ -448,20 +595,26 @@ class Database:
         return await self.fetchall(
             """
             SELECT * FROM contacts
-            WHERE name LIKE ? ESCAPE '\\'
+            WHERE user_id = ?
+              AND (
+               name LIKE ? ESCAPE '\\'
                OR relation_or_company LIKE ? ESCAPE '\\'
                OR phone LIKE ? ESCAPE '\\'
                OR email LIKE ? ESCAPE '\\'
                OR notes LIKE ? ESCAPE '\\'
                OR REPLACE(REPLACE(REPLACE(phone, ' ', ''), '-', ''), '+', '') LIKE ? ESCAPE '\\'
+              )
             ORDER BY name COLLATE NOCASE, id DESC
             LIMIT ?
             """,
-            (pattern, pattern, pattern, pattern, pattern, digit_pattern, limit),
+            (self._uid(), pattern, pattern, pattern, pattern, pattern, digit_pattern, limit),
         )
 
     async def count_contacts(self) -> int:
-        row = await self.fetchone("SELECT COUNT(*) AS total FROM contacts")
+        row = await self.fetchone(
+            "SELECT COUNT(*) AS total FROM contacts WHERE user_id = ?",
+            (self._uid(),),
+        )
         return int(row["total"]) if row else 0
 
     async def insert_expense(
@@ -475,10 +628,10 @@ class Database:
     ) -> int:
         return await self.execute(
             """
-            INSERT INTO expenses (amount, currency, category, description, spent_on, created_at)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO expenses (amount, currency, category, description, spent_on, created_at, user_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
-            (amount, currency, category, description, spent_on, iso(now())),
+            (amount, currency, category, description, spent_on, iso(now()), self._uid()),
         )
 
     async def expense_rows_between(self, start_iso: str, end_iso: str) -> list[dict[str, Any]]:
@@ -486,10 +639,10 @@ class Database:
             """
             SELECT category, currency, SUM(amount) AS total, COUNT(*) AS n
             FROM expenses
-            WHERE spent_on >= ? AND spent_on < ?
+            WHERE user_id = ? AND spent_on >= ? AND spent_on < ?
             GROUP BY category, currency
             """,
-            (start_iso, end_iso),
+            (self._uid(), start_iso, end_iso),
         )
 
     async def upsert_project(self, alias: str, repo_url: str, base_branch: str) -> None:
@@ -548,9 +701,9 @@ class Database:
         row = await self.fetchone(
             """
             SELECT COUNT(*) AS total FROM expenses
-            WHERE spent_on >= ? AND spent_on < ?
+            WHERE user_id = ? AND spent_on >= ? AND spent_on < ?
             """,
-            (start_iso, end_iso),
+            (self._uid(), start_iso, end_iso),
         )
         return int(row["total"]) if row else 0
 
@@ -565,11 +718,11 @@ class Database:
                     SELECT n.id, n.content, n.tags, n.created_at
                     FROM notes_fts AS f
                     JOIN notes AS n ON n.id = f.rowid
-                    WHERE notes_fts MATCH ?
+                    WHERE notes_fts MATCH ? AND n.user_id = ?
                     ORDER BY rank
                     LIMIT ?
                     """,
-                    (match, limit),
+                    (match, self._uid(), limit),
                 )
                 if rows:
                     return rows
@@ -581,12 +734,15 @@ class Database:
             """
             SELECT id, content, tags, created_at
             FROM notes
-            WHERE content LIKE ? ESCAPE '\\' OR tags LIKE ? ESCAPE '\\'
+            WHERE user_id = ? AND (content LIKE ? ESCAPE '\\' OR tags LIKE ? ESCAPE '\\')
             ORDER BY id DESC
             LIMIT ?
             """,
-            (pattern, pattern, limit),
+            (self._uid(), pattern, pattern, limit),
         )
+
+    def _notice_key(self, dedupe_key: str) -> str:
+        return f"u{self._uid()}:{dedupe_key}"
 
     async def claim_notification(self, dedupe_key: str, kind: str, payload: str = "") -> bool:
         async with self._lock:
@@ -595,7 +751,7 @@ class Database:
                 INSERT OR IGNORE INTO notification_log (dedupe_key, kind, payload, sent_at)
                 VALUES (?, ?, ?, ?)
                 """,
-                (dedupe_key, kind, payload, iso(now())),
+                (self._notice_key(dedupe_key), kind, payload, iso(now())),
             )
             cursor = await self.connection.execute("SELECT changes()")
             row = await cursor.fetchone()
@@ -606,18 +762,18 @@ class Database:
     async def release_notification(self, dedupe_key: str) -> None:
         await self.execute(
             "DELETE FROM notification_log WHERE dedupe_key = ?",
-            (dedupe_key,),
+            (self._notice_key(dedupe_key),),
         )
 
     async def last_notification_at(self, kind: str, payload: str) -> str | None:
         row = await self.fetchone(
             """
             SELECT sent_at FROM notification_log
-            WHERE kind = ? AND payload = ?
+            WHERE kind = ? AND payload = ? AND dedupe_key LIKE ?
             ORDER BY sent_at DESC
             LIMIT 1
             """,
-            (kind, payload),
+            (kind, payload, f"u{self._uid()}:%"),
         )
         return row["sent_at"] if row else None
 
@@ -643,17 +799,17 @@ class Database:
             text = text[:4000] + "…"
         async with self._lock:
             await self.connection.execute(
-                "INSERT INTO chat_history (role, content, created_at) VALUES (?, ?, ?)",
-                (role, text, iso(now())),
+                "INSERT INTO chat_history (role, content, created_at, user_id) VALUES (?, ?, ?, ?)",
+                (role, text, iso(now()), self._uid()),
             )
             await self.connection.execute(
                 """
                 DELETE FROM chat_history
-                WHERE id NOT IN (
-                    SELECT id FROM chat_history ORDER BY id DESC LIMIT ?
+                WHERE user_id = ? AND id NOT IN (
+                    SELECT id FROM chat_history WHERE user_id = ? ORDER BY id DESC LIMIT ?
                 )
                 """,
-                (CHAT_HISTORY_LIMIT,),
+                (self._uid(), self._uid(), CHAT_HISTORY_LIMIT),
             )
             await self.connection.commit()
 
@@ -662,18 +818,19 @@ class Database:
             """
             SELECT role, content, created_at
             FROM chat_history
+            WHERE user_id = ?
             ORDER BY id DESC
             LIMIT ?
             """,
-            (limit,),
+            (self._uid(), limit),
         )
         rows.reverse()
         return rows
 
     async def get_preference(self, key: str, default: str | None = None) -> str | None:
         row = await self.fetchone(
-            "SELECT value FROM user_preferences WHERE key = ?",
-            (key,),
+            "SELECT value FROM user_preferences WHERE user_id = ? AND key = ?",
+            (self._uid(), key),
         )
         if row is None:
             return default
@@ -683,39 +840,42 @@ class Database:
         stamp = iso(now())
         await self.execute(
             """
-            INSERT INTO user_preferences (key, value, updated_at)
-            VALUES (?, ?, ?)
-            ON CONFLICT(key) DO UPDATE SET
+            INSERT INTO user_preferences (user_id, key, value, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(user_id, key) DO UPDATE SET
                 value = excluded.value,
                 updated_at = excluded.updated_at
             """,
-            (key, value, stamp),
+            (self._uid(), key, value, stamp),
         )
 
     async def delete_preference(self, key: str) -> None:
-        await self.execute("DELETE FROM user_preferences WHERE key = ?", (key,))
+        await self.execute(
+            "DELETE FROM user_preferences WHERE user_id = ? AND key = ?",
+            (self._uid(), key),
+        )
 
     async def pop_preference(self, key: str) -> str | None:
         async with self._lock:
             cursor = await self.connection.execute(
-                "SELECT value FROM user_preferences WHERE key = ?",
-                (key,),
+                "SELECT value FROM user_preferences WHERE user_id = ? AND key = ?",
+                (self._uid(), key),
             )
             row = await cursor.fetchone()
             await cursor.close()
             if row is None:
                 return None
             await self.connection.execute(
-                "DELETE FROM user_preferences WHERE key = ?",
-                (key,),
+                "DELETE FROM user_preferences WHERE user_id = ? AND key = ?",
+                (self._uid(), key),
             )
             await self.connection.commit()
             return str(row["value"])
 
     async def delete_preferences_with_prefix(self, prefix: str) -> None:
         await self.execute(
-            "DELETE FROM user_preferences WHERE key LIKE ?",
-            (prefix + "%",),
+            "DELETE FROM user_preferences WHERE user_id = ? AND key LIKE ?",
+            (self._uid(), prefix + "%"),
         )
 
     async def purge_ephemeral_preferences(self, older_than_days: int = 2) -> None:

@@ -17,7 +17,16 @@ from tenacity import before_sleep_log, retry, retry_if_exception, stop_after_att
 from config import MAX_TOOL_ROUNDS, MODEL_NAME, settings
 from database import db
 from timefmt import as_bool, iso, now, upcoming_days
-from tools import calendar_tool, contacts_tool, cursor_tool, expenses_tool, gmail_tool, notes_tool, tasks_tool
+from tools import (
+    calendar_tool,
+    cash_tool,
+    contacts_tool,
+    cursor_tool,
+    expenses_tool,
+    gmail_tool,
+    notes_tool,
+    tasks_tool,
+)
 
 logger = logging.getLogger("jarvis.agent")
 
@@ -43,6 +52,7 @@ _SPECS = (
     + notes_tool.SPECS
     + contacts_tool.SPECS
     + expenses_tool.SPECS
+    + cash_tool.SPECS
     + cursor_tool.SPECS
     + gmail_tool.SPECS
     + [PREFERENCE_SPEC]
@@ -82,11 +92,34 @@ async def close_client() -> None:
 
 
 def system_instruction() -> str:
+    from tenant import current_profile, is_owner
     from timefmt import format_datetime
 
     current = format_datetime(now())
-    return f"""Sos Jarvis, el asistente personal. Hablás de vos, en español rioplatense, corto y concreto.
-No uses relleno, no pidas disculpas largas y no pongas emojis salvo que aporten.
+    profile = current_profile() or {}
+    personality = str(profile.get("personality") or "").strip()
+    bot_name = str(profile.get("assistant_name") or "Jarvis").strip() or "Jarvis"
+    if personality:
+        opening = (
+            f"Sos {bot_name}, el asistente personal de {profile.get('name') or 'esta persona'}. "
+            f"{personality}"
+        )
+    else:
+        opening = (
+            "Sos Jarvis, el asistente personal. Hablás de vos, en español rioplatense, corto y concreto.\n"
+            "No uses relleno, no pidas disculpas largas y no pongas emojis salvo que aporten."
+        )
+    local_only = ""
+    if not is_owner():
+        local_only = (
+            "\n- Esta persona no tiene Google ni Cursor conectados. "
+            "No llames calendario, Gmail ni herramientas de Cursor o GitHub. "
+            "La caja y las obras de SimpleObra sí son de esta persona: usá get_cash, add_cash_movement, list_obras y get_obra_report con su token. "
+            "Si la herramienta pide el token, decile que lo pegue (empieza con sobra_). No lo repitas. "
+            "Si pide un evento, un mail o un repo, decile que eso todavía no está en su cuenta "
+            "y ofrecé anotarlo como tarea o nota.\n"
+        )
+    return f"""{opening}
 
 AHORA ({settings.timezone_name}): {current}.
 Próximos días, usá esta tabla y no calcules la fecha por tu cuenta:
@@ -96,18 +129,24 @@ Al usuario le mostrás las fechas como DD-MM-AAAA y la hora en 24 h.
 Cuando llamás herramientas, pasá ISO 8601 con offset, por ejemplo 2026-12-03T15:30:00-03:00.
 
 Reglas:
-- No inventes eventos, mails, tareas, notas, contactos ni gastos. Si no lo devolvió una herramienta, no existe.
+{local_only}- No inventes eventos, mails, tareas, notas, contactos ni gastos. Si no lo devolvió una herramienta, no existe.
 - Un teléfono, mail o dato de una persona se guarda con save_contact y se busca con search_contacts.
-- Un gasto o un comprobante se registra con add_expense. Moneda ARS o USD. Categoría: comida, servicios, auto, hogar, software o varios. Si no es obvia, usá varios. La fecha del ticket va en date_iso; si no se ve, no la inventes y dejá que la herramienta use hoy.
+- Un gasto personal o un comprobante de todos los días se registra con add_expense. Queda solo en el cuaderno de Jarvis, no en SimpleObra. Moneda ARS o USD. Categoría: comida, servicios, auto, hogar, software o varios. Si no es obvia, usá varios. La fecha del ticket va en date_iso; si no se ve, no la inventes y dejá que la herramienta use hoy.
+- La caja del día se consulta con get_cash. Es solo lectura. No es el costo de una obra.
+- Las obras de SimpleObra se listan con list_obras. scope es open (abiertas, por defecto), closed o all. Cuando pidan las obras abiertas, llamala y respondé cada una con código, nombre, estado, cliente y avance. No digas que no tenés acceso al listado.
+- El informe de una obra se pide con get_obra_report, con el nombre o el código. Usala para el avance, lo que falta cobrar, lo que falta pagar, el presupuesto, los partes o un informe. Es solo lectura y no carga gastos. El avance es progress.schedulePct. Falta cobrar es money.toCollect. Falta pagar es money.toPay. Lo pagado o el costo de la obra es money.paid y el costo real del presupuesto: salen de las órdenes de pago de SimpleObra. add_expense no los cambia. Si hay varias coincidencias, preguntá cuál y no elijas una.
+- Si SimpleObra no autoriza el token, no digas que expiró ni que fue revocado. El recuadro de Tesorería muestra www.bunas.com.ar, pero ese dominio no tiene la aplicación. La API está en simpleobra.com.ar.
+- Un gasto o un cobro de la caja o de una obra se anota con add_cash_movement, nunca con add_expense. direction es egreso para un gasto e ingreso para un cobro. Si el usuario nombró una obra, pasá project con el código o el nombre. No uses la palabra varios.
+- add_cash_movement no anota hasta el botón Confirmar. Solo está cargado si POST /api/jarvis/cash-movements responde ok true y trae movement.id. Recién ahí decí el monto, la descripción, movement.sessionNumber y movement.balanceAfter. Si no hay movement.id, decí que no se guardó. Si mandaste project, confirmá paymentOrder.number o receipt.number.
 - Para "¿me llegó un mail de...?" o "buscá el último recibo" usá search_emails. Es solo lectura.
 - Si un correo trae un comprobante (banco, Mercado Pago, Stripe, Railway, servicios), no lo agendes. Mencioná el monto y que el botón Registrar gasto lo carga. No llames add_expense por ese mail salvo que el usuario lo pida en texto.
-- Una foto o un PDF puede ser un ticket, una transferencia, un flyer o un dato. Extraé solo lo que esté escrito. Comprobante: add_expense. Evento con fecha y hora: create_event. Persona: save_contact. Dato suelto: save_note.
+- Una foto o un PDF puede ser un ticket, una transferencia, un flyer o un dato. Extraé solo lo que esté escrito. Comprobante de todos los días: add_expense. Comprobante de una obra: add_cash_movement con project. Evento con fecha y hora: create_event. Persona: save_contact. Dato suelto: save_note.
 - Antes de crear un evento, revisá disponibilidad. Si hay conflicto, no lo fuerces: preguntá. Solo volvé a llamar create_event con force=true si el usuario lo pidió explícito.
 - Para dar una tarea por hecha usá complete_task. No pide confirmación.
 - Para cancelar o borrar una o varias tareas usá delete_tasks una sola vez, con todos los ids. No las partas de a una.
 - Últimos cambios, commits o el estado de un proyecto: usá get_recent_commits. Es solo lectura y no modifica nada.
 - launch_cursor_agent solo si pide modificar código o crear una funcionalidad. No la uses para mirar commits ni para contar el estado del repo.
-- Si una herramienta responde confirmation_required, la acción NO se ejecutó. Para borrar, pedí Confirmar o Cancelar. Para Cursor, pedí el botón Lanzar en Cursor. No digas que ya se lanzó ni que ya se borró.
+- Si una herramienta responde confirmation_required, la acción NO se ejecutó. Para borrar o para la caja, pedí Confirmar o Cancelar. Para Cursor, pedí el botón Lanzar en Cursor. No digas que ya se lanzó, que ya se borró ni que el movimiento de caja ya se anotó.
 - No borres ni canceles nada que el usuario no haya pedido de forma explícita.
 - Si falta un dato imprescindible (por ejemplo la hora de fin), preguntá una sola cosa.
 - Una idea suelta, un dato o una lista se guardan con save_note y etiquetas cortas.
@@ -277,6 +316,16 @@ async def set_user_preference(key: str, value: str) -> dict[str, Any]:
 
 
 async def _call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
+    from tenant import OWNER_ONLY_TOOLS, is_owner
+
+    if name in OWNER_ONLY_TOOLS and not is_owner():
+        return {
+            "ok": False,
+            "error": (
+                "Esta cuenta todavía no tiene calendario, correo ni repositorios. "
+                "Podés anotar, crear tareas, guardar contactos y cargar gastos."
+            ),
+        }
     functions = {
         "list_events": calendar_tool.list_events,
         "check_availability": calendar_tool.check_availability,
@@ -294,6 +343,10 @@ async def _call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         "search_contacts": contacts_tool.search_contacts,
         "add_expense": expenses_tool.add_expense,
         "get_expenses_summary": expenses_tool.get_expenses_summary,
+        "get_cash": cash_tool.get_cash,
+        "add_cash_movement": cash_tool.add_cash_movement,
+        "list_obras": cash_tool.list_obras,
+        "get_obra_report": cash_tool.get_obra_report,
         "register_project": cursor_tool.register_project,
         "list_projects": cursor_tool.list_projects,
         "launch_cursor_agent": cursor_tool.launch_cursor_agent,
@@ -512,4 +565,14 @@ async def execute_confirmed_action(action: dict[str, Any]) -> str:
             return "Esas tareas ya no estaban pendientes."
         noun = "tarea" if count == 1 else "tareas"
         return f"Cancelé {count} {noun}."
+    if kind == "cash_movement":
+        result = await cash_tool.perform_cash_movement(
+            action.get("direction"),
+            action.get("amount"),
+            action.get("description"),
+            action.get("project"),
+        )
+        if not result.get("ok") or not result.get("saved"):
+            return escape(result.get("error") or "No se guardó.")
+        return escape(str(result.get("reply") or "No se guardó."))
     return "No reconozco esa acción."

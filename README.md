@@ -213,6 +213,8 @@ sudo systemctl restart jarvis.service
 | `/estado` | Uptime, RAM del proceso, estado de `token.json`, Calendar, Tasks, Gmail, pendientes, notas, contactos, gastos del mes y último backup (fecha y tamaño) |
 | `/test_briefing` | Corre ahora el briefing completo: Calendar, tareas, Gmail y resumen de Gemini |
 
+Hay una cuenta por persona de Telegram. Cada una tiene sus tareas, notas, contactos, gastos, historial y forma de hablar. El calendario, Gmail y Cursor quedan en la cuenta principal hasta que la otra persona conecte los suyos.
+
 `CURSOR_API_KEY` es opcional. Sin ella Jarvis arranca igual. Con la clave, podés registrar un repo (`alias` + URL https + rama) y pedir que lance un agente de Cursor. No lo lanza hasta que apretás **Lanzar en Cursor**. La clave se crea en el dashboard de Cursor, en Cloud Agents. Preguntar por últimos commits, cambios o el estado de un proyecto consulta GitHub en solo lectura (`GITHUB_TOKEN` también es opcional) y no lanza un agente.
 
 En el chat libre podés decir, por ejemplo: "agendame dentista el martes que viene a las 10", "anotá que el módem es el de la caja azul #casa", "qué tengo mañana", "pasá la reunión de las 15 a las 17", "buscá la nota del libro", "guardá que el mail de Gustavo es gustavo@ejemplo.com", "pasame el teléfono de Gustavo", "gasté 4500 pesos en el super". Una nota de voz se manda tal cual a Gemini, sin otro servicio de transcripción. Una foto o un PDF (flyer, ticket, transferencia) también: si es un comprobante lo carga como gasto, si es un evento lo agenda y si es un dato lo anota.

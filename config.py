@@ -102,6 +102,8 @@ class Settings:
     gemini_api_key: str
     cursor_api_key: str
     github_token: str
+    simpleobra_url: str
+    simpleobra_token: str
     timezone_name: str
     timezone: ZoneInfo
 
@@ -140,6 +142,8 @@ def _load_settings() -> Settings:
         gemini_api_key=os.environ["GEMINI_API_KEY"].strip(),
         cursor_api_key=os.getenv("CURSOR_API_KEY", "").strip(),
         github_token=os.getenv("GITHUB_TOKEN", "").strip(),
+        simpleobra_url=os.getenv("SIMPLEOBRA_URL", "").strip().rstrip("/"),
+        simpleobra_token=os.getenv("SIMPLEOBRA_TOKEN", "").strip(),
         timezone_name=timezone_name,
         timezone=timezone,
     )
