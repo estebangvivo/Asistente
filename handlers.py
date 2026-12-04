@@ -31,7 +31,7 @@ from database import db
 from google_auth import ping, token_status
 from messaging import escape, send_html
 from scheduler import expense_keyboard, get_engine, is_quiet, toggle_quiet
-from tenant import current_profile, is_owner, use_user
+from tenant import current_profile, current_user_id, is_owner, use_user
 from timefmt import (
     end_of_day,
     start_of_day,
@@ -45,7 +45,7 @@ from timefmt import (
     uptime_text,
 )
 from tools import calendar_tool
-from tools.cash_tool import accept_pasted_token, find_token, strip_token
+from tools.cash_tool import accept_pasted_token, find_token, resolve_project, strip_token
 from tools.expenses_tool import add_expense, get_expenses_summary
 from tools.notes_tool import recent_notes
 from tools.tasks_tool import complete_task, reschedule_task
@@ -55,6 +55,8 @@ logger = logging.getLogger("jarvis.telegram")
 _agent = JarvisAgent()
 _MAX_MEDIA = 15 * 1024 * 1024
 _PRIVATE = filters.ChatType.PRIVATE
+_CONFIRM_WORDS = {"confirmar", "confirmo", "confirma", "confirmá", "confirme", "ok", "dale", "sí", "si"}
+_CANCEL_WORDS = {"cancelar", "cancela", "cancelá"}
 
 
 def _guarded(callback):
@@ -436,7 +438,68 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not cleaned:
             return
         text = cleaned
+    word = text.lower().strip().rstrip(".!")
+    pending = await _latest_pending()
+    if pending and word in _CONFIRM_WORDS:
+        token, _raw = pending
+        reply = await _confirm(token)
+        await send_html(context.bot, update.effective_chat.id, reply)
+        return
+    if pending and word in _CANCEL_WORDS:
+        token, _raw = pending
+        await db.delete_preference(f"pending:{token}")
+        await send_html(context.bot, update.effective_chat.id, "Cancelado. No anoté el movimiento.")
+        return
+    if pending and await _hold_cash_confirmation(update, context, pending, text):
+        return
     await _ask(update, context, text, history_text=text)
+
+
+async def _hold_cash_confirmation(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    pending: tuple[str, str],
+    text: str,
+) -> bool:
+    token, raw = pending
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError:
+        return False
+    actions = payload.get("actions") or []
+    if len(actions) != 1 or not isinstance(actions[0], dict):
+        return False
+    action = actions[0]
+    if action.get("type") != "cash_movement":
+        return False
+    chat_id = update.effective_chat.id
+    found = await resolve_project(text)
+    if found.get("ambiguous"):
+        await send_html(context.bot, chat_id, escape(found.get("summary") or found.get("error") or "Hay más de una obra."))
+        return True
+    name = str(found.get("name") or "").strip()
+    current = str(action.get("project") or "").strip()
+    if found.get("matched") and name and name.casefold() != current.casefold():
+        action["project"] = name
+        payload["actions"] = [action]
+        await db.set_preference(f"pending:{token}", json.dumps(payload, ensure_ascii=False))
+        kind = "gasto" if action.get("direction") == "egreso" else "cobro"
+        body = (
+            f"<b>Caja</b>\n"
+            f"Vas a anotar un <b>{kind}</b> de {escape(action.get('amount'))} "
+            f"en {escape(name)}: {escape(action.get('description'))}.\n"
+            "Apretá Confirmar."
+        )
+        markup = InlineKeyboardMarkup(
+            [[
+                InlineKeyboardButton("✅ Confirmar", callback_data=f"ok:{token}"),
+                InlineKeyboardButton("❌ Cancelar", callback_data=f"no:{token}"),
+            ]]
+        )
+        await send_html(context.bot, chat_id, body, reply_markup=markup)
+        return True
+    await send_html(context.bot, chat_id, "El gasto ya está listo. Apretá Confirmar o escribí confirmar.")
+    return True
 
 
 async def on_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -676,6 +739,24 @@ async def _register_receipt(token: str) -> str:
     )
 
 
+async def _latest_pending() -> tuple[str, str] | None:
+    row = await db.fetchone(
+        """
+        SELECT key, value FROM user_preferences
+        WHERE user_id = ? AND key LIKE 'pending:%'
+        ORDER BY updated_at DESC
+        LIMIT 1
+        """,
+        (current_user_id(),),
+    )
+    if row is None:
+        return None
+    key = str(row["key"])
+    if not key.startswith("pending:"):
+        return None
+    return key.removeprefix("pending:"), str(row["value"])
+
+
 async def _confirm(token: str) -> str:
     raw = await db.pop_preference(f"pending:{token}")
     if not raw:
@@ -688,8 +769,14 @@ async def _confirm(token: str) -> str:
     if now() - created > timedelta(hours=12):
         return "Esa confirmación venció. Pedímelo de nuevo."
     lines = []
+    retry = False
     for action in payload.get("actions") or []:
-        lines.append(await execute_confirmed_action(action))
+        text = await execute_confirmed_action(action)
+        lines.append(text)
+        if action.get("type") == "cash_movement" and "Anoté el" not in text:
+            retry = True
+    if retry:
+        await db.set_preference(f"pending:{token}", raw)
     return "\n".join(lines) or "No había nada para ejecutar."
 
 

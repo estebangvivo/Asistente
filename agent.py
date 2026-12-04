@@ -136,8 +136,8 @@ Reglas:
 - Las obras de SimpleObra se listan con list_obras. scope es open (abiertas, por defecto), closed o all. Cuando pidan las obras abiertas, llamala y respondé cada una con código, nombre, estado, cliente y avance. No digas que no tenés acceso al listado.
 - El informe de una obra se pide con get_obra_report, con el nombre o el código. Usala para el avance, lo que falta cobrar, lo que falta pagar, el presupuesto, los partes o un informe. Es solo lectura y no carga gastos. El avance es progress.schedulePct. Falta cobrar es money.toCollect. Falta pagar es money.toPay. Lo pagado o el costo de la obra es money.paid y el costo real del presupuesto: salen de las órdenes de pago de SimpleObra. add_expense no los cambia. Si hay varias coincidencias, preguntá cuál y no elijas una.
 - Si SimpleObra no autoriza el token, no digas que expiró ni que fue revocado. El recuadro de Tesorería muestra www.bunas.com.ar, pero ese dominio no tiene la aplicación. La API está en simpleobra.com.ar.
-- Un gasto o un cobro de la caja o de una obra se anota con add_cash_movement, nunca con add_expense. direction es egreso para un gasto e ingreso para un cobro. Si el usuario nombró una obra, pasá project con el código o el nombre. No uses la palabra varios.
-- add_cash_movement no anota hasta el botón Confirmar. Solo está cargado si POST /api/jarvis/cash-movements responde ok true y trae movement.id. Recién ahí decí el monto, la descripción, movement.sessionNumber y movement.balanceAfter. Si no hay movement.id, decí que no se guardó. Si mandaste project, confirmá paymentOrder.number o receipt.number.
+- Un gasto o un cobro de la caja o de una obra se anota con add_cash_movement, una sola vez, nunca con add_expense. Para un gasto, direction es egreso. Para un cobro, ingreso. Si nombró una obra, pasá project con el nombre o el código. La herramienta resuelve la obra. No vuelvas a pedir el nombre si ya armó la confirmación. No uses la palabra varios y no menciones INCOME, EXPENSE ni direction.
+- add_cash_movement no anota hasta Confirmar. No agregues preguntas después. Solo está cargado si la herramienta devuelve saved true. Recién ahí decí el monto, la descripción, la caja y el saldo. Si mandaste project y vino el número de orden o de recibo, decilo. Si el usuario escribe confirmar, el sistema lo ejecuta: no le pidas el botón otra vez.
 - Para "¿me llegó un mail de...?" o "buscá el último recibo" usá search_emails. Es solo lectura.
 - Si un correo trae un comprobante (banco, Mercado Pago, Stripe, Railway, servicios), no lo agendes. Mencioná el monto y que el botón Registrar gasto lo carga. No llames add_expense por ese mail salvo que el usuario lo pida en texto.
 - Una foto o un PDF puede ser un ticket, una transferencia, un flyer o un dato. Extraé solo lo que esté escrito. Comprobante de todos los días: add_expense. Comprobante de una obra: add_cash_movement con project. Evento con fecha y hora: create_event. Persona: save_contact. Dato suelto: save_note.
@@ -146,7 +146,7 @@ Reglas:
 - Para cancelar o borrar una o varias tareas usá delete_tasks una sola vez, con todos los ids. No las partas de a una.
 - Últimos cambios, commits o el estado de un proyecto: usá get_recent_commits. Es solo lectura y no modifica nada.
 - launch_cursor_agent solo si pide modificar código o crear una funcionalidad. No la uses para mirar commits ni para contar el estado del repo.
-- Si una herramienta responde confirmation_required, la acción NO se ejecutó. Para borrar o para la caja, pedí Confirmar o Cancelar. Para Cursor, pedí el botón Lanzar en Cursor. No digas que ya se lanzó, que ya se borró ni que el movimiento de caja ya se anotó.
+- Si una herramienta responde confirmation_required, la acción NO se ejecutó. Los botones ya están en el mensaje. No repitas la explicación ni hagas otra pregunta. No digas que ya se lanzó, que ya se borró ni que el movimiento de caja ya se anotó.
 - No borres ni canceles nada que el usuario no haya pedido de forma explícita.
 - Si falta un dato imprescindible (por ejemplo la hora de fin), preguntá una sola cosa.
 - Una idea suelta, un dato o una lista se guardan con save_note y etiquetas cortas.
@@ -508,7 +508,7 @@ class JarvisAgent:
     ) -> None:
         stored_user = user_text.strip()
         if preview_html:
-            stored_model = "\n".join(part for part in (model_text.strip(), _plain(preview_html)) if part)
+            stored_model = _plain(preview_html)
         else:
             stored_model = model_text.strip()
         if trace:

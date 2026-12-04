@@ -244,6 +244,10 @@ def _direction(value: object) -> str:
     raise ValueError("El movimiento tiene que ser un ingreso o un egreso.")
 
 
+def _api_direction(kind: str) -> str:
+    return "EXPENSE" if kind == "egreso" else "INCOME"
+
+
 def _description(value: object) -> str:
     text = " ".join(str(value or "").split())[:200]
     if len(text) < 2:
@@ -608,6 +612,64 @@ def _ambiguous_text(projects: list[Any]) -> str:
     return "\n".join(lines)
 
 
+async def _project_rows(token: str, base: str) -> list[dict[str, Any]]:
+    payload = await asyncio.to_thread(
+        _request, "GET", "/api/jarvis/projects?scope=all", None, token, base
+    )
+    raw = payload.get("projects")
+    if not payload.get("ok") or not isinstance(raw, list):
+        return []
+    return [item for item in raw if isinstance(item, dict)]
+
+
+def _project_label(item: dict[str, Any]) -> str:
+    name = str(item.get("name") or "").strip()
+    code = str(item.get("code") or "").strip()
+    if len(name) >= 3:
+        return name
+    return code or name
+
+
+async def resolve_project(query: str, token: str = "", base: str = "") -> dict[str, Any]:
+    """Una obra, varias, o ninguna. El nombre que devuelve entra en el movimiento."""
+    text = " ".join(str(query or "").split())
+    if not text:
+        return {"ok": True, "name": ""}
+    token = token or await _bearer()
+    base = (base or await _base_url()).rstrip("/")
+    rows = await _project_rows(token, base)
+    needle = text.casefold()
+    exact: list[dict[str, Any]] = []
+    partial: list[dict[str, Any]] = []
+    for item in rows:
+        code = str(item.get("code") or "").strip()
+        name = str(item.get("name") or "").strip()
+        folded = {code.casefold(), name.casefold()}
+        if needle in folded:
+            exact.append(item)
+        elif needle in name.casefold() or needle in code.casefold():
+            partial.append(item)
+        else:
+            words = [word for word in re.split(r"[^0-9a-záéíóúñ]+", needle) if len(word) >= 4]
+            blob = f"{code} {name}".casefold()
+            if words and all(word in blob for word in words):
+                partial.append(item)
+    chosen = exact or partial
+    if len(chosen) == 1:
+        return {"ok": True, "matched": True, "name": _project_label(chosen[0])}
+    if len(chosen) > 1:
+        return {
+            "ok": False,
+            "ambiguous": True,
+            "error": "Hay más de una obra. Preguntá cuál, con código y nombre. No elijas una.",
+            "summary": _ambiguous_text(chosen),
+            "projects": chosen,
+        }
+    if len(text) < 3:
+        return {"ok": False, "error": "No encontré esa obra. Decime el nombre completo."}
+    return {"ok": True, "matched": False, "name": text}
+
+
 async def _exact_project_name(query: str, token: str, base: str) -> str:
     payload = await asyncio.to_thread(
         _request, "GET", "/api/jarvis/projects?scope=all", None, token, base
@@ -709,6 +771,11 @@ async def add_cash_movement(
     except ValueError as exc:
         return {"ok": False, "error": str(exc)}
     obra = _project(project)
+    if obra:
+        found = await resolve_project(obra, token, await _base_url())
+        if not found.get("ok"):
+            return found
+        obra = str(found.get("name") or "")
     if value <= 0 or value > 100_000_000:
         return {"ok": False, "error": "El importe tiene que ser mayor a cero."}
     current = await get_cash()
@@ -743,8 +810,9 @@ async def add_cash_movement(
         "confirmation_required": True,
         "preview_html": preview,
         "message": (
-            "El movimiento NO se anotó. El sistema muestra botones Confirmar y Cancelar. "
-            "No digas que ya quedó cargado. No uses la palabra varios."
+            "El movimiento NO se anotó. Ya hay botones Confirmar y Cancelar. "
+            "No hagas preguntas. No digas que ya quedó cargado. "
+            "No menciones direction, INCOME, EXPENSE ni varios."
         ),
         "action": action,
         "summary": current.get("summary"),
@@ -768,12 +836,24 @@ async def perform_cash_movement(
     except ValueError as exc:
         return {"ok": False, "error": str(exc)}
     obra = _project(project)
-    body: dict[str, Any] = {"type": kind, "amount": value, "description": text}
+    if obra:
+        found = await resolve_project(obra, token, await _base_url())
+        if not found.get("ok"):
+            return found
+        obra = str(found.get("name") or "")
+    body: dict[str, Any] = {
+        "direction": _api_direction(kind),
+        "amount": value,
+        "description": text,
+    }
     if obra:
         body["project"] = obra
     result = await asyncio.to_thread(
         _request, "POST", "/api/jarvis/cash-movements", body, token, await _base_url()
     )
+    error = str(result.get("error") or "")
+    if "INCOME" in error or "EXPENSE" in error:
+        result = {**result, "ok": False, "error": "No se guardó el movimiento. Escribí confirmar para reintentar."}
     reply = _saved_reply(result, kind, value, text, obra)
     if reply is None:
         if not result.get("ok"):
