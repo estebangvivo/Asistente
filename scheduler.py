@@ -1,0 +1,839 @@
+"""Briefing, radar, cierre del día y backup. Corre en el mismo event loop del bot."""
+
+from __future__ import annotations
+
+import asyncio
+import gzip
+import logging
+import secrets
+import shutil
+import sqlite3
+import sys
+from pathlib import Path
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from apscheduler.triggers.combining import OrTrigger
+from apscheduler.triggers.cron import CronTrigger
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+
+from config import (
+    BACKUP_DIR,
+    BACKUP_HOUR,
+    BACKUP_KEEP,
+    BACKUP_MINUTE,
+    DB_PATH,
+    DEFAULT_BRIEFING_TIME,
+    EVENING_HOUR,
+    EVENING_MINUTE,
+    PROPOSAL_SLOTS,
+    HEARTBEAT_COOLDOWN_MINUTES,
+    HEARTBEAT_EVENT_MINUTES,
+    HEARTBEAT_MAX_PER_RUN,
+    HEARTBEAT_TASK_HOURS,
+    TOMORROW_MORNING_HOUR,
+    TOMORROW_MORNING_MINUTE,
+    WORK_START_HOUR,
+    settings,
+)
+from database import db
+from messaging import escape, send_html
+from timefmt import (
+    end_of_day,
+    format_datetime,
+    format_range,
+    human_delta,
+    human_due,
+    iso,
+    now,
+    parse_datetime,
+    parse_hhmm,
+    start_of_day,
+)
+from tools import calendar_tool, gmail_tool, notes_tool, weather_tool
+from tools.tasks_tool import public_task
+
+logger = logging.getLogger("jarvis.scheduler")
+
+_engine: "ProactiveEngine | None" = None
+
+
+def get_engine() -> "ProactiveEngine | None":
+    return _engine
+
+
+def heartbeat_slots() -> list[tuple[int, int]]:
+    slots: list[tuple[int, int]] = []
+    cursor = WORK_START_HOUR * 60
+    limit = 22 * 60
+    while cursor < limit:
+        slots.append((cursor // 60, cursor % 60))
+        cursor += 45
+    return slots
+
+
+async def is_quiet() -> bool:
+    return (await db.get_preference("dnd", "0")) == "1"
+
+
+async def toggle_quiet() -> bool:
+    enabled = not await is_quiet()
+    await db.set_preference("dnd", "1" if enabled else "0")
+    return enabled
+
+
+@dataclass
+class _Alert:
+    when: datetime
+    text: str
+    markup: InlineKeyboardMarkup
+    dedupe_key: str
+    kind: str
+    payload: str
+
+
+class ProactiveEngine:
+    def __init__(self, bot: object) -> None:
+        self.bot = bot
+        self.scheduler = AsyncIOScheduler(timezone=settings.timezone)
+
+    async def start(self) -> None:
+        global _engine
+        _engine = self
+        raw = await db.get_preference("briefing_time", DEFAULT_BRIEFING_TIME)
+        hour, minute = parse_hhmm(raw or DEFAULT_BRIEFING_TIME)
+        tz = settings.timezone
+        self.scheduler.add_job(
+            self.briefing,
+            CronTrigger(hour=hour, minute=minute, timezone=tz),
+            id="briefing",
+            replace_existing=True,
+            coalesce=True,
+            max_instances=1,
+            misfire_grace_time=3 * 3600,
+        )
+        slots = heartbeat_slots()
+        self.scheduler.add_job(
+            self.heartbeat,
+            OrTrigger([CronTrigger(hour=h, minute=m, timezone=tz) for h, m in slots]),
+            id="heartbeat",
+            replace_existing=True,
+            coalesce=True,
+            max_instances=1,
+            misfire_grace_time=10 * 60,
+        )
+        self.scheduler.add_job(
+            self.proposal,
+            OrTrigger(
+                [CronTrigger(hour=hour, minute=minute, timezone=tz) for hour, minute in PROPOSAL_SLOTS]
+            ),
+            id="proposal",
+            replace_existing=True,
+            coalesce=True,
+            max_instances=1,
+            misfire_grace_time=45 * 60,
+        )
+        self.scheduler.add_job(
+            self.evening,
+            CronTrigger(hour=EVENING_HOUR, minute=EVENING_MINUTE, timezone=tz),
+            id="evening",
+            replace_existing=True,
+            coalesce=True,
+            max_instances=1,
+            misfire_grace_time=2 * 3600,
+        )
+        self.scheduler.add_job(
+            self.backup,
+            CronTrigger(day_of_week="sun", hour=BACKUP_HOUR, minute=BACKUP_MINUTE, timezone=tz),
+            id="backup",
+            replace_existing=True,
+            coalesce=True,
+            max_instances=1,
+            misfire_grace_time=6 * 3600,
+        )
+        self.scheduler.start()
+        for job in self.scheduler.get_jobs():
+            logger.info("Programada %s → %s", job.id, job.next_run_time)
+
+    def shutdown(self) -> None:
+        if self.scheduler.running:
+            self.scheduler.shutdown(wait=False)
+            logger.info("Scheduler detenido")
+
+    def reschedule_briefing(self, hour: int, minute: int) -> None:
+        if self.scheduler.get_job("briefing") is None:
+            return
+        self.scheduler.reschedule_job(
+            "briefing",
+            trigger=CronTrigger(hour=hour, minute=minute, timezone=settings.timezone),
+        )
+        job = self.scheduler.get_job("briefing")
+        logger.info("Briefing reprogramado → %s", job.next_run_time if job else "?")
+
+    async def briefing(self) -> None:
+        await self._guard("briefing", self._briefing)
+
+    async def heartbeat(self) -> None:
+        await self._guard("heartbeat", self._heartbeat)
+
+    async def proposal(self) -> None:
+        await self._guard("proposal", self._proposal)
+
+    async def evening(self) -> None:
+        await self._guard("evening", self._evening)
+
+    async def backup(self) -> None:
+        await self._guard("backup", self._backup)
+
+    async def _guard(self, name: str, func: object) -> None:
+        try:
+            await func()  # type: ignore[operator]
+        except Exception:
+            logger.exception("Falló la tarea programada %s", name)
+
+    async def _poll_cursor_agents(self) -> None:
+        from tools import cursor_tool
+
+        try:
+            updates = await cursor_tool.poll_open_agents()
+        except Exception:
+            logger.exception("No pude revisar los agentes de Cursor")
+            return
+        for item in updates:
+            key = f"cursor:{item['agent_id']}:{item['status']}"
+            if not await db.claim_notification(key, "cursor", str(item["agent_id"])):
+                await db.update_cursor_task(str(item["agent_id"]), item["status"], item.get("pr_url") or item.get("link") or "")
+                continue
+            if item["status"] == "FINISHED":
+                lines = [f"<b>Cursor terminó</b> el trabajo en {escape(item['project_alias'])}."]
+            else:
+                lines = [f"<b>Cursor falló</b> en {escape(item['project_alias'])}."]
+            if item.get("pr_url"):
+                lines.append(f"Pull Request: {escape(item['pr_url'])}")
+            if item.get("branch"):
+                lines.append(f"Rama: {escape(item['branch'])}")
+            if item.get("url"):
+                lines.append(f"Seguimiento: {escape(item['url'])}")
+            if item.get("summary"):
+                lines.append(escape(item["summary"]))
+            try:
+                await send_html(self.bot, settings.allowed_user_id, "\n".join(lines))
+            except Exception:
+                await db.release_notification(key)
+                logger.exception("No pude avisar el agente %s", item["agent_id"])
+                continue
+            await db.update_cursor_task(
+                str(item["agent_id"]),
+                item["status"],
+                item.get("pr_url") or item.get("link") or "",
+            )
+            logger.info("Avisé el agente Cursor %s (%s)", item["agent_id"], item["status"])
+
+    async def _warn_server(self) -> None:
+        message = await asyncio.to_thread(_check_server_message)
+        if not message:
+            return
+        key = f"health:{now().strftime('%Y-%m-%d')}"
+        if not await db.claim_notification(key, "health", message[:120]):
+            return
+        try:
+            await send_html(self.bot, settings.allowed_user_id, escape(message))
+        except Exception:
+            await db.release_notification(key)
+            logger.exception("No pude avisar el estado del servidor")
+
+    async def _warn_reauth(self) -> None:
+        key = f"reauth:{now().strftime('%Y-%m-%d')}"
+        if not await db.claim_notification(key, "reauth", "google"):
+            return
+        try:
+            await send_html(
+                self.bot,
+                settings.allowed_user_id,
+                "<b>Google hay que renovarlo.</b>\n"
+                "Sigo con tareas, notas, contactos y gastos en la base.\n"
+                "En el servidor:\n"
+                "<code>cd /opt/jarvis && .venv/bin/python google_auth.py</code>\n"
+                "En esta PC:\n"
+                "<code>.venv\\Scripts\\python google_auth.py --local-server</code>",
+            )
+        except Exception:
+            await db.release_notification(key)
+            logger.exception("No pude avisar que Google necesita reautorización")
+
+    async def run_briefing_now(self) -> None:
+        await self._briefing(respect_quiet=False)
+
+    async def _briefing(self, respect_quiet: bool = True) -> None:
+        if respect_quiet and await is_quiet():
+            logger.info("Briefing omitido: modo silencio")
+            return
+        payload = await self._collect_day()
+        if payload.get("reauth"):
+            await self._warn_reauth()
+        text = ""
+        try:
+            from agent import summarize_briefing
+
+            text = await summarize_briefing(payload)
+        except Exception:
+            logger.exception("Gemini no armó el briefing. Uso el resumen directo.")
+        if text.strip():
+            body = f"<b>Briefing</b>\n\n{escape(text)}"
+        else:
+            body = _fallback_briefing(payload)
+        proposal = await self._suggestion_for(payload)
+        if proposal:
+            body += f"\n\n<b>Propuesta</b>\n{escape(proposal)}"
+            await db.add_chat("model", proposal)
+        receipts = [
+            mail["receipt"]
+            for mail in (payload.get("emails") or [])
+            if isinstance(mail, dict) and mail.get("receipt")
+        ]
+        markup = await expense_keyboard(receipts)
+        await send_html(self.bot, settings.allowed_user_id, body, reply_markup=markup)
+        logger.info("Briefing enviado")
+
+    async def _collect_day(self) -> dict:
+        current = now()
+        start = start_of_day(current)
+        end = end_of_day(current)
+        events_result = await calendar_tool.list_events(iso(start), iso(end))
+        emails_result = await gmail_tool.get_recent_important_emails(hours_back=14, max_results=8)
+        weather = await weather_tool.today_forecast()
+        open_tasks = await db.tasks_open_until(iso(end))
+        overdue: list[dict] = []
+        today_tasks: list[dict] = []
+        for task in open_tasks:
+            try:
+                due = parse_datetime(task["due_datetime"])
+            except ValueError:
+                continue
+            item = public_task(task)
+            if due.date() < current.date():
+                overdue.append(item)
+            else:
+                today_tasks.append(item)
+        events = []
+        if events_result.get("ok"):
+            events = [event for event in events_result.get("events", []) if not event.get("declined")]
+        slots = calendar_tool.compute_free_slots(events, current, 30) if events_result.get("ok") else []
+        reauth = bool(events_result.get("reauth") or emails_result.get("reauth"))
+        return {
+            "stamp": format_datetime(current),
+            "events": events[:20],
+            "calendar_error": None if events_result.get("ok") else events_result.get("error"),
+            "tasks_today": today_tasks[:20],
+            "tasks_overdue": overdue[:20],
+            "pending_total": await db.count_pending(),
+            "free_slots": slots[:8],
+            "emails": (emails_result.get("emails") or [])[:8],
+            "email_error": None if emails_result.get("ok") else emails_result.get("error"),
+            "weather": weather,
+            "reauth": reauth,
+        }
+
+    async def _heartbeat(self) -> None:
+        await self._warn_server()
+        await self._poll_cursor_agents()
+        if await is_quiet():
+            logger.info("Radar omitido: modo silencio")
+            return
+        current = now()
+        if current.hour < WORK_START_HOUR or current.hour >= 22:
+            return
+        alerts = await self._collect_alerts(current)
+        if not alerts:
+            logger.info("Radar en silencio: no hay nada en la ventana")
+            return
+        sent = 0
+        for alert in alerts:
+            if sent >= HEARTBEAT_MAX_PER_RUN:
+                break
+            if not await self._cooled_down(alert.kind, alert.payload):
+                continue
+            if not await db.claim_notification(alert.dedupe_key, alert.kind, alert.payload):
+                continue
+            try:
+                await send_html(
+                    self.bot,
+                    settings.allowed_user_id,
+                    alert.text,
+                    reply_markup=alert.markup,
+                )
+            except Exception:
+                await db.release_notification(alert.dedupe_key)
+                logger.exception("No pude enviar una alerta del radar")
+                continue
+            sent += 1
+        if sent:
+            logger.info("Radar envió %s alerta(s)", sent)
+
+    async def _proposal(self) -> None:
+        if await is_quiet():
+            logger.info("Propuesta omitida: modo silencio")
+            return
+        current = now()
+        payload = await self._collect_day()
+        if payload.get("reauth"):
+            await self._warn_reauth()
+        text = await self._suggestion_for(payload)
+        if not text:
+            logger.info("Propuesta omitida: no hay un siguiente paso concreto")
+            return
+        key = f"proposal:{current.strftime('%Y-%m-%d')}-{current.hour:02d}"
+        if not await db.claim_notification(key, "proposal", text[:120]):
+            logger.info("Propuesta ya enviada en esta hora")
+            return
+        try:
+            await send_html(
+                self.bot,
+                settings.allowed_user_id,
+                f"<b>Una cosa</b>\n\n{escape(text)}",
+            )
+            await db.add_chat("model", text)
+        except Exception:
+            await db.release_notification(key)
+            logger.exception("No pude enviar la propuesta")
+            return
+        logger.info("Propuesta enviada")
+
+    async def _suggestion_for(self, payload: dict) -> str:
+        rows = await db.list_tasks(status="pending", limit=8)
+        notes = await notes_tool.recent_notes(3)
+        return suggestion_text(
+            current=now(),
+            overdue=payload.get("tasks_overdue") or [],
+            today=payload.get("tasks_today") or [],
+            pending=[public_task(row) for row in rows],
+            slots=payload.get("free_slots") or [],
+            emails=payload.get("emails") or [],
+            notes=notes,
+        )
+
+    async def _cooled_down(self, kind: str, payload: str) -> bool:
+        sent = await db.last_notification_at(kind, payload)
+        if not sent:
+            return True
+        try:
+            stamp = parse_datetime(sent)
+        except ValueError:
+            return True
+        return now() - stamp >= timedelta(minutes=HEARTBEAT_COOLDOWN_MINUTES)
+
+    async def _collect_alerts(self, current: datetime) -> list[_Alert]:
+        alerts: list[_Alert] = []
+        window_start = current - timedelta(minutes=15)
+        window_end = current + timedelta(minutes=HEARTBEAT_EVENT_MINUTES)
+        events_result = await calendar_tool.list_events(iso(window_start), iso(window_end))
+        if events_result.get("reauth"):
+            await self._warn_reauth()
+        for event in events_result.get("events") or []:
+            if event.get("all_day") or event.get("declined") or not event.get("blocks_time"):
+                continue
+            try:
+                start = parse_datetime(event["start"])
+            except ValueError:
+                continue
+            if start < window_start or start > window_end:
+                continue
+            token = secrets.token_hex(4)
+            await db.set_preference(
+                f"cb:{token}",
+                _json(
+                    {
+                        "event_id": event["id"],
+                        "summary": event["summary"],
+                        "start": event["start"],
+                        "end": event["end"],
+                        "all_day": False,
+                    }
+                ),
+            )
+            where = f"\n{escape(event['location'])}" if event.get("location") else ""
+            text = (
+                f"<b>{escape(event['summary'])}</b>\n"
+                f"{escape(human_delta(start, current))}\n"
+                f"{escape(event['display'])}{where}"
+            )
+            alerts.append(
+                _Alert(
+                    when=start,
+                    text=text,
+                    markup=_event_keyboard(token),
+                    dedupe_key=f"event:{event['id']}:{event['start']}",
+                    kind="event",
+                    payload=str(event["id"]),
+                )
+            )
+
+        task_start = current - timedelta(minutes=30)
+        task_end = current + timedelta(hours=HEARTBEAT_TASK_HOURS)
+        tasks = await db.tasks_in_window(iso(task_start), iso(task_end))
+        for task in tasks:
+            try:
+                due = parse_datetime(task["due_datetime"])
+            except ValueError:
+                continue
+            text = (
+                f"<b>{escape(task['title'])}</b>\n"
+                f"{escape(human_delta(due, current))} · {escape(task['priority'])} · "
+                f"{escape(task['category'])}\n"
+                f"{escape(human_due(task.get('due_datetime')))}"
+            )
+            alerts.append(
+                _Alert(
+                    when=due,
+                    text=text,
+                    markup=_task_keyboard(int(task["id"])),
+                    dedupe_key=f"task:{task['id']}:{task['due_datetime']}",
+                    kind="task",
+                    payload=str(task["id"]),
+                )
+            )
+        alerts.sort(key=lambda alert: alert.when)
+        return alerts
+
+    async def _evening(self) -> None:
+        if await is_quiet():
+            logger.info("Cierre omitido: modo silencio")
+            return
+        tasks = await db.open_tasks_for_close()
+        if not tasks:
+            await send_html(
+                self.bot,
+                settings.allowed_user_id,
+                f"<b>Cierre del día</b>\n{escape(format_datetime(now()))}\n\nNo quedaron tareas pendientes para hoy.",
+            )
+            logger.info("Cierre enviado (sin pendientes)")
+            return
+        lines = [f"<b>Cierre del día</b>\n{escape(format_datetime(now()))}", "", "Quedaron estas tareas:"]
+        for task in tasks[:20]:
+            lines.append(
+                f"• #{task['id']} [{escape(task['priority'])}] {escape(task['title'])} "
+                f"({escape(task['category'])}) — {escape(human_due(task.get('due_datetime')))}"
+            )
+        if len(tasks) > 20:
+            lines.append(f"…y {len(tasks) - 20} más.")
+        top = min(tasks, key=_task_rank)
+        lines.append("")
+        lines.append(
+            f"La que conviene cerrar primero es «{escape(top['title'])}» "
+            f"({escape(top['priority'])})."
+        )
+        lines.append("Si querés, las paso todas a mañana a las 09:00.")
+        token = secrets.token_hex(4)
+        await db.set_preference(
+            f"cb:{token}",
+            _json({"ids": [int(task["id"]) for task in tasks]}),
+        )
+        markup = InlineKeyboardMarkup(
+            [[InlineKeyboardButton("📅 Reprogramar todo para mañana 09:00", callback_data=f"ra:{token}")]]
+        )
+        await send_html(self.bot, settings.allowed_user_id, "\n".join(lines), reply_markup=markup)
+        logger.info("Cierre enviado con %s tareas", len(tasks))
+
+    async def _backup(self) -> None:
+        try:
+            await db.checkpoint()
+            filename = await asyncio.to_thread(_backup_sync)
+            removed = await db.purge_notifications()
+            await db.purge_ephemeral_preferences()
+            logger.info("Backup %s listo. Notificaciones viejas borradas: %s", filename, removed)
+        except Exception:
+            logger.exception("Falló el backup")
+            try:
+                await send_html(
+                    self.bot,
+                    settings.allowed_user_id,
+                    "No pude hacer el backup de la base. Mirá <code>logs/jarvis.log</code>.",
+                )
+            except Exception:
+                logger.exception("Tampoco pude avisar el fallo del backup")
+
+
+async def expense_keyboard(receipts: list[dict]) -> InlineKeyboardMarkup | None:
+    rows: list[list[InlineKeyboardButton]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for receipt in receipts:
+        try:
+            amount = float(receipt["amount"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        currency = str(receipt.get("currency") or "ARS")
+        description = " ".join(str(receipt.get("description") or "Comprobante").split())[:120]
+        category = str(receipt.get("category") or "varios")
+        identity = (currency, f"{amount:.2f}", description.lower())
+        if identity in seen or amount <= 0:
+            continue
+        seen.add(identity)
+        token = secrets.token_hex(4)
+        await db.set_preference(
+            f"cb:{token}",
+            _json(
+                {
+                    "kind": "expense",
+                    "amount": round(amount, 2),
+                    "currency": currency,
+                    "category": category,
+                    "description": description,
+                }
+            ),
+        )
+        label = receipt.get("amount_label") or f"{amount:.2f}"
+        rows.append([
+            InlineKeyboardButton(
+                f"💸 Registrar {currency} {label}",
+                callback_data=f"gx:{token}",
+            )
+        ])
+        if len(rows) == 4:
+            break
+    if not rows:
+        return None
+    return InlineKeyboardMarkup(rows)
+
+
+def _check_server_message() -> str | None:
+    if not sys.platform.startswith("linux"):
+        return None
+    temps: list[float] = []
+    thermal = Path("/sys/class/thermal")
+    if thermal.exists():
+        for probe in thermal.glob("thermal_zone*/temp"):
+            try:
+                raw = int(probe.read_text(encoding="utf-8").strip())
+            except (OSError, ValueError):
+                continue
+            temps.append(raw / 1000 if raw > 200 else float(raw))
+    problems: list[str] = []
+    if temps and max(temps) >= 80:
+        problems.append(f"CPU a {max(temps):.0f}°C")
+    try:
+        disk = shutil.disk_usage("/")
+    except OSError:
+        disk = None
+    if disk and disk.total and (disk.used / disk.total) >= 0.85:
+        problems.append(f"disco / al {disk.used / disk.total * 100:.0f}%")
+    if not problems:
+        return None
+    return "Alerta del servidor: " + " y ".join(problems) + ". Conviene mirarlo antes de que se corte."
+
+
+def _json(payload: dict) -> str:
+    import json
+
+    return json.dumps(payload, ensure_ascii=False)
+
+
+def _event_keyboard(token: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [[
+            InlineKeyboardButton("✅ Listo", callback_data=f"ea:{token}"),
+            InlineKeyboardButton("⏰ Posponer 1h", callback_data=f"es:{token}"),
+            InlineKeyboardButton("📅 Pasar a mañana", callback_data=f"em:{token}"),
+        ]]
+    )
+
+
+def _task_keyboard(task_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [[
+            InlineKeyboardButton("✅ Listo", callback_data=f"tc:{task_id}"),
+            InlineKeyboardButton("⏰ Posponer 1h", callback_data=f"ts:{task_id}"),
+            InlineKeyboardButton("📅 Pasar a mañana", callback_data=f"tm:{task_id}"),
+        ]]
+    )
+
+
+def _task_rank(task: dict) -> tuple:
+    priority = {"alta": 0, "media": 1, "baja": 2}.get(str(task.get("priority")), 3)
+    due = task.get("due") or task.get("due_datetime") or "9999"
+    return (priority, str(due), int(task.get("id") or 0))
+
+
+def _best_task(tasks: list[dict]) -> dict | None:
+    if not tasks:
+        return None
+    return min(tasks, key=_task_rank)
+
+
+def _next_gap(slots: list[dict], current: datetime, minimum: int = 45) -> tuple[datetime, datetime] | None:
+    chosen: tuple[datetime, datetime] | None = None
+    for slot in slots:
+        try:
+            start = parse_datetime(slot["start"])
+            end = parse_datetime(slot["end"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if end <= current:
+            continue
+        begin = current if start < current else start
+        minutes = int((end - begin).total_seconds() // 60)
+        if minutes < minimum:
+            continue
+        if chosen is None or begin < chosen[0]:
+            chosen = (begin, end)
+    return chosen
+
+
+def _clean(value: object, limit: int) -> str:
+    text = " ".join(str(value or "").split())
+    if len(text) > limit:
+        return text[: limit - 1] + "…"
+    return text
+
+
+def suggestion_text(
+    *,
+    current: datetime,
+    overdue: list[dict],
+    today: list[dict],
+    pending: list[dict],
+    slots: list[dict],
+    emails: list[dict],
+    notes: list[dict],
+) -> str:
+    """Una propuesta concreta, o vacío si no hay un paso real."""
+    gap = _next_gap(slots, current)
+    gap_label = format_range(gap[0], gap[1]) if gap else ""
+    task = _best_task(overdue)
+    if task:
+        title = _clean(task.get("title"), 80)
+        when = _clean(task.get("display"), 40) or "sin fecha"
+        if gap:
+            return f"«{title}» está vencida ({when}). El primer hueco libre es {gap_label}. ¿La muevo ahí?"
+        return (
+            f"«{title}» está vencida ({when}) y hoy no queda un hueco de 45 minutos. "
+            "¿La paso a mañana a las 09:00?"
+        )
+
+    task = _best_task(today)
+    if task and (gap or _due_soon(task, current)):
+        title = _clean(task.get("title"), 80)
+        when = _clean(task.get("display"), 40) or "hoy"
+        if gap:
+            return f"Te queda «{title}» ({when}). Hay un hueco {gap_label}. ¿La dejo en ese hueco?"
+        return f"«{title}» vence pronto ({when}). ¿La paso a mañana a las 09:00 si no llegás?"
+
+    seen = {int(item["id"]) for item in overdue + today if item.get("id") is not None}
+    others = [
+        item
+        for item in pending
+        if item.get("id") not in seen and item.get("priority") in {"alta", "media"}
+    ]
+    task = _best_task(others)
+    long_gap = _next_gap(slots, current, minimum=60)
+    if task and long_gap:
+        title = _clean(task.get("title"), 80)
+        when = _clean(task.get("display"), 40) or "sin fecha"
+        label = format_range(long_gap[0], long_gap[1])
+        return f"Tenés libre {label} y «{title}» figura como {when}. ¿La adelanto a ese hueco?"
+
+    plain_mail = [mail for mail in emails if not mail.get("receipt")]
+    if plain_mail:
+        mail = plain_mail[0]
+        sender = _clean(mail.get("from"), 60) or "alguien"
+        subject = _clean(mail.get("subject"), 80)
+        return f"Llegó un correo de {sender}: «{subject}». ¿Lo agendo o lo anoto?"
+
+    for note in notes:
+        created = note.get("created_at")
+        try:
+            stamp = parse_datetime(created) if created else None
+        except ValueError:
+            stamp = None
+        if stamp is None or current - stamp > timedelta(hours=48):
+            continue
+        snippet = _clean(note.get("content"), 140)
+        if len(snippet) < 8:
+            continue
+        return f"Anotaste: «{snippet}». ¿Lo convierto en una tarea?"
+    return ""
+
+
+def _due_soon(task: dict, current: datetime) -> bool:
+    raw = task.get("due") or task.get("due_datetime")
+    if not raw:
+        return False
+    try:
+        due = parse_datetime(str(raw))
+    except ValueError:
+        return False
+    return timedelta(0) <= due - current <= timedelta(hours=3)
+
+
+def _fallback_briefing(payload: dict) -> str:
+    lines = [f"<b>Briefing — {escape(payload.get('stamp', ''))}</b>", ""]
+    lines.append("<b>Clima</b>")
+    weather = payload.get("weather") or {}
+    if weather.get("ok") and weather.get("line"):
+        lines.append(escape(weather["line"]))
+    else:
+        lines.append(escape(weather.get("error") or "Sin dato de clima."))
+    lines.append("")
+    lines.append("<b>Agenda</b>")
+    if payload.get("calendar_error"):
+        lines.append(escape(payload["calendar_error"]))
+    elif not payload.get("events"):
+        lines.append("Sin eventos.")
+    else:
+        for event in payload["events"]:
+            where = f" · {escape(event['location'])}" if event.get("location") else ""
+            lines.append(f"• {escape(event['display'])} — {escape(event['summary'])}{where}")
+    lines.append("")
+    lines.append("<b>Tareas</b>")
+    overdue = payload.get("tasks_overdue") or []
+    today = payload.get("tasks_today") or []
+    if not overdue and not today:
+        lines.append("Nada vencido ni para hoy.")
+    for task in overdue:
+        lines.append(f"• vencida #{task['id']} [{escape(task['priority'])}] {escape(task['title'])} — {escape(task['display'])}")
+    for task in today:
+        lines.append(f"• #{task['id']} [{escape(task['priority'])}] {escape(task['title'])} — {escape(task['display'])}")
+    total = payload.get("pending_total")
+    if isinstance(total, int):
+        lines.append(f"Pendientes en total: {total}.")
+    lines.append("")
+    lines.append("<b>Correo</b>")
+    if payload.get("email_error"):
+        lines.append(escape(payload["email_error"]))
+    elif not payload.get("emails"):
+        lines.append("Sin correos importantes o no leídos en la ventana.")
+    else:
+        for mail in payload["emails"]:
+            lines.append(
+                f"• {escape(mail.get('from', ''))}: {escape(mail.get('subject', ''))}"
+            )
+    lines.append("")
+    lines.append("<b>Huecos libres desde ahora hasta las 21:00</b>")
+    slots = payload.get("free_slots") or []
+    if not slots:
+        lines.append("No hay huecos de 30 minutos.")
+    else:
+        for slot in slots:
+            lines.append(f"• {escape(slot.get('display', ''))}")
+    return "\n".join(lines)
+
+
+def _backup_sync() -> str:
+    BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    stamp = now().strftime("%Y%m%d-%H%M%S")
+    raw_path = BACKUP_DIR / f"jarvis-{stamp}.db"
+    gz_path = BACKUP_DIR / f"jarvis-{stamp}.db.gz"
+    source = sqlite3.connect(DB_PATH)
+    target = sqlite3.connect(raw_path)
+    try:
+        source.backup(target)
+    finally:
+        target.close()
+        source.close()
+    with raw_path.open("rb") as src, gzip.open(gz_path, "wb", compresslevel=6) as dst:
+        shutil.copyfileobj(src, dst)
+    raw_path.unlink(missing_ok=True)
+    files = sorted(BACKUP_DIR.glob("jarvis-*.db.gz"))
+    for old in files[:-BACKUP_KEEP]:
+        old.unlink(missing_ok=True)
+    return gz_path.name
