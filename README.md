@@ -8,8 +8,9 @@ Zona horaria fija: `America/Argentina/Cordoba`. Fechas hacia vos: `DD-MM-AAAA` y
 
 | Cuándo | Qué |
 |---|---|
-| 07:30, o la hora que guardés en preferencias | Briefing: clima de Villa María (Open-Meteo, sin API key), agenda del día, tareas vencidas o de hoy, correos de personas, bancos y servicios, huecos desde la hora actual hasta las 21:00, y una propuesta concreta si hay algo que hacer. Un comprobante trae el botón Registrar gasto |
-| 13:30 y 17:30 | Una sola propuesta, si hay una tarea vencida, un hueco útil, un correo importante o una nota reciente. Si no hay nada concreto, no escribe |
+| 07:30, o la hora que guardés en preferencias | Briefing: clima de Villa María (Open-Meteo, sin API key), agenda del día, tareas vencidas o de hoy, correos de personas, bancos y servicios, huecos desde la hora actual hasta las 21:00, un plan de hasta tres ítems y una propuesta con botones **Hacerlo** y **Ahora no**. Un comprobante trae el botón Registrar gasto |
+| 13:30 | Una sola propuesta, con **Hacerlo** y **Ahora no**, si hay un paso concreto. Si no hay nada, no escribe. **Ahora no** deja esa propuesta quieta el resto del día |
+| 17:30 | Cómo sigue el plan de la mañana. Si no había plan, una propuesta. Si no queda nada, no escribe |
 | Cada 45 minutos, de 08:00 a 22:00 | Radar. Si no hay un evento en los próximos 90 minutos ni una tarea que venza en 2 horas, no manda nada. En el mismo ciclo mira los agentes de Cursor que siguen en curso y avisa una sola vez cuando terminan o fallan, con el link de la rama o del Pull Request |
 | 21:00 | Cierre: tareas de hoy que quedaron abiertas, cuál conviene cerrar primero, y un botón para pasarlas todas a mañana 09:00 |
 | Domingo 03:00 | Copia comprimida de `data/jarvis.db` en `backups/`. Conserva las últimas 4 y borra alertas de más de 30 días |
@@ -217,7 +218,7 @@ Hay una cuenta por persona de Telegram. Cada una tiene sus tareas, notas, contac
 
 `CURSOR_API_KEY` es opcional. Sin ella Jarvis arranca igual. Con la clave, podés registrar un repo (`alias` + URL https + rama) y pedir que lance un agente de Cursor. No lo lanza hasta que apretás **Lanzar en Cursor**. La clave se crea en el dashboard de Cursor, en Cloud Agents. Preguntar por últimos commits, cambios o el estado de un proyecto consulta GitHub en solo lectura (`GITHUB_TOKEN` también es opcional) y no lanza un agente.
 
-En el chat libre podés decir, por ejemplo: "agendame dentista el martes que viene a las 10", "anotá que el módem es el de la caja azul #casa", "qué tengo mañana", "pasá la reunión de las 15 a las 17", "buscá la nota del libro", "guardá que el mail de Gustavo es gustavo@ejemplo.com", "pasame el teléfono de Gustavo", "gasté 4500 pesos en el super". Una nota de voz se manda tal cual a Gemini, sin otro servicio de transcripción. Una foto o un PDF (flyer, ticket, transferencia) también: si es un comprobante lo carga como gasto, si es un evento lo agenda y si es un dato lo anota.
+En el chat libre podés decir, por ejemplo: "agendame dentista el martes que viene a las 10", "anotá que el módem es el de la caja azul #casa", "qué tengo mañana", "pasá la reunión de las 15 a las 17", "buscá la nota del libro", "guardá que el mail de Gustavo es gustavo@ejemplo.com", "pasame el teléfono de Gustavo", "gasté 4500 pesos en el super". Una nota de voz se manda tal cual a Gemini, sin otro servicio de transcripción. Una foto o un PDF (flyer, ticket, transferencia) también: si es un comprobante personal lo carga como gasto, si es una factura o un cheque de una obra lo manda a SimpleObra y queda en borrador, si es un evento lo agenda y si es un dato lo anota. Solo dice que algo quedó guardado en SimpleObra cuando la API responde ok y el id del registro. Si faltan datos, pregunta únicamente esos. Si hay varias obras, clientes o partidas, muestra la lista y espera cuál elegís.
 
 En el radar, cada aviso trae **Listo**, **Posponer 1h** y **Pasar a mañana**. En un evento, "pasar a mañana" conserva la hora. En una tarea, la mueve a las 09:00.
 

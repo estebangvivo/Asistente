@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import gzip
+import hashlib
+import json
 import logging
 import secrets
 import shutil
@@ -51,6 +53,7 @@ from timefmt import (
     parse_datetime,
     parse_hhmm,
     start_of_day,
+    tomorrow_morning,
 )
 from tools import calendar_tool, gmail_tool, notes_tool, weather_tool
 from tools.tasks_tool import public_task
@@ -304,17 +307,31 @@ class ProactiveEngine:
             body = f"<b>Briefing</b>\n\n{escape(text)}"
         else:
             body = _fallback_briefing(payload)
-        proposal = await self._suggestion_for(payload)
-        if proposal:
-            body += f"\n\n<b>Propuesta</b>\n{escape(proposal)}"
-            await db.add_chat("model", proposal)
+        plan = await self._remember_plan(payload)
+        if plan:
+            lines = ["", "<b>Plan de hoy</b>"]
+            for index, item in enumerate(plan, start=1):
+                lines.append(f"{index}. {escape(item['title'])}")
+            body += "\n" + "\n".join(lines)
+        offer = await self._next_offer(payload)
+        offer_markup = None
+        if offer is not None:
+            offer_markup = await self._prepare_offer(offer)
+            if offer_markup is not None:
+                body += f"\n\n<b>Propuesta</b>\n{escape(offer['text'])}"
+                await db.add_chat("model", offer["text"])
         receipts = [
             mail["receipt"]
             for mail in (payload.get("emails") or [])
             if isinstance(mail, dict) and mail.get("receipt")
         ]
-        markup = await expense_keyboard(receipts)
-        await send_html(self.bot, current_user_id(), body, reply_markup=markup)
+        markup = _merge_keyboards(await expense_keyboard(receipts), offer_markup)
+        try:
+            await send_html(self.bot, current_user_id(), body, reply_markup=markup)
+        except Exception:
+            if offer is not None and offer_markup is not None:
+                await db.release_notification(f"watch:{offer['fingerprint']}")
+            raise
         logger.info("Briefing enviado a %s", current_user_id())
 
     async def _collect_day(self) -> dict:
@@ -409,29 +426,155 @@ class ProactiveEngine:
             logger.info("Propuesta omitida: modo silencio")
             return
         current = now()
+        if current.hour >= 17 and await self._report_plan(current):
+            return
         payload = await self._collect_day()
         if payload.get("reauth"):
             await self._warn_reauth()
-        text = await self._suggestion_for(payload)
-        if not text:
+        offer = await self._next_offer(payload)
+        if offer is None:
             logger.info("Propuesta omitida: no hay un siguiente paso concreto")
             return
         key = f"proposal:{current.strftime('%Y-%m-%d')}-{current.hour:02d}"
-        if not await db.claim_notification(key, "proposal", text[:120]):
+        if not await db.claim_notification(key, "proposal", offer["text"][:120]):
             logger.info("Propuesta ya enviada en esta hora")
             return
         try:
-            await send_html(
-                self.bot,
-                current_user_id(),
-                f"<b>Una cosa</b>\n\n{escape(text)}",
-            )
-            await db.add_chat("model", text)
+            sent = await self._send_offer(offer)
         except Exception:
             await db.release_notification(key)
             logger.exception("No pude enviar la propuesta")
             return
+        if not sent:
+            await db.release_notification(key)
+            logger.info("Propuesta omitida: ese paso ya se había ofrecido")
+            return
         logger.info("Propuesta enviada")
+
+    async def _remember_plan(self, payload: dict) -> list[dict]:
+        rows = await db.list_tasks(status="pending", limit=12)
+        items = plan_items(
+            overdue=payload.get("tasks_overdue") or [],
+            today=payload.get("tasks_today") or [],
+            pending=[public_task(row) for row in rows],
+        )
+        await db.set_preference(
+            f"plan:{now().strftime('%Y-%m-%d')}",
+            _json({"items": items}),
+        )
+        return items
+
+    async def _report_plan(self, current: datetime) -> bool:
+        raw = await db.get_preference(f"plan:{current.strftime('%Y-%m-%d')}")
+        if not raw:
+            return False
+        key = f"plan-check:{current.strftime('%Y-%m-%d')}"
+        if await _already_sent(key):
+            return True
+        try:
+            stored = json.loads(raw)
+            items = stored.get("items") if isinstance(stored, dict) else stored
+        except json.JSONDecodeError:
+            return False
+        if not isinstance(items, list) or not items:
+            return False
+        still: list[dict] = []
+        for item in items:
+            try:
+                task = await db.get_task(int(item["id"]))
+            except (KeyError, TypeError, ValueError):
+                continue
+            if task and task.get("status") == "pending":
+                still.append(task)
+        if not await db.claim_notification(key, "plan", "check"):
+            return True
+        if not still:
+            text = "<b>Plan de hoy</b>\n\nYa está cerrado."
+            markup = None
+        else:
+            lines = ["<b>Del plan de hoy siguen estas</b>", ""]
+            for task in still:
+                lines.append(f"• {escape(task['title'])}")
+            text = "\n".join(lines)
+            payload = await self._collect_day()
+            open_ids = {int(task["id"]) for task in still}
+            markup = None
+            for offer in await self._offers_for(payload):
+                task_id = (offer.get("action") or {}).get("task_id")
+                if task_id in open_ids:
+                    markup = await self._prepare_offer(offer)
+                    if markup is not None:
+                        text += f"\n\n{escape(offer['text'])}"
+                        await db.add_chat("model", offer["text"])
+                    break
+        try:
+            await send_html(self.bot, current_user_id(), text, reply_markup=markup)
+        except Exception:
+            await db.release_notification(key)
+            logger.exception("No pude contar el plan de la tarde")
+            return True
+        logger.info("Conté el plan del día")
+        return True
+
+    async def _offers_for(self, payload: dict) -> list[dict]:
+        rows = await db.list_tasks(status="pending", limit=8)
+        notes = await notes_tool.recent_notes(3)
+        skipped = await _skipped_today()
+        fresh: list[dict] = []
+        for offer in ranked_offers(
+            current=now(),
+            overdue=payload.get("tasks_overdue") or [],
+            today=payload.get("tasks_today") or [],
+            pending=[public_task(row) for row in rows],
+            slots=payload.get("free_slots") or [],
+            emails=payload.get("emails") or [],
+            notes=notes,
+        ):
+            if offer["fingerprint"] in skipped:
+                continue
+            if await _already_sent(f"watch:{offer['fingerprint']}"):
+                continue
+            fresh.append(offer)
+        return fresh
+
+    async def _next_offer(self, payload: dict) -> dict | None:
+        offers = await self._offers_for(payload)
+        return offers[0] if offers else None
+
+    async def _send_offer(self, offer: dict) -> bool:
+        markup = await self._prepare_offer(offer)
+        if markup is None:
+            return False
+        try:
+            await send_html(
+                self.bot,
+                current_user_id(),
+                f"<b>Una cosa</b>\n\n{escape(offer['text'])}",
+                reply_markup=markup,
+            )
+            await db.add_chat("model", offer["text"])
+        except Exception:
+            await db.release_notification(f"watch:{offer['fingerprint']}")
+            raise
+        return True
+
+    async def _prepare_offer(self, offer: dict) -> InlineKeyboardMarkup | None:
+        if await _already_sent(f"watch:{offer['fingerprint']}"):
+            return None
+        token = secrets.token_hex(4)
+        await db.set_preference(
+            f"watch:{token}",
+            _json({"fingerprint": offer["fingerprint"], "action": offer["action"]}),
+        )
+        if not await db.claim_notification(f"watch:{offer['fingerprint']}", "watch", offer["text"][:120]):
+            await db.delete_preference(f"watch:{token}")
+            return None
+        return InlineKeyboardMarkup(
+            [[
+                InlineKeyboardButton("✅ Hacerlo", callback_data=f"wh:{token}"),
+                InlineKeyboardButton("Ahora no", callback_data=f"wn:{token}"),
+            ]]
+        )
 
     async def _suggestion_for(self, payload: dict) -> str:
         rows = await db.list_tasks(status="pending", limit=8)
@@ -659,9 +802,92 @@ def _check_server_message() -> str | None:
 
 
 def _json(payload: dict) -> str:
-    import json
-
     return json.dumps(payload, ensure_ascii=False)
+
+
+async def _already_sent(key: str) -> bool:
+    row = await db.fetchone(
+        "SELECT 1 AS present FROM notification_log WHERE dedupe_key = ?",
+        (db._notice_key(key),),
+    )
+    return row is not None
+
+
+async def _skipped_today() -> set[str]:
+    raw = await db.get_preference(f"skip:{now().strftime('%Y-%m-%d')}", "[]")
+    try:
+        items = json.loads(raw or "[]")
+    except json.JSONDecodeError:
+        return set()
+    if not isinstance(items, list):
+        return set()
+    return {str(item) for item in items}
+
+
+async def _remember_skip(fingerprint: str) -> None:
+    if not fingerprint:
+        return
+    current = await _skipped_today()
+    current.add(fingerprint)
+    await db.set_preference(
+        f"skip:{now().strftime('%Y-%m-%d')}",
+        json.dumps(sorted(current), ensure_ascii=False),
+    )
+
+
+async def run_watch_action(token: str) -> str:
+    raw = await db.pop_preference(f"watch:{token}")
+    if not raw:
+        return "Ese aviso ya no está pendiente."
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError:
+        return "No pude leer ese aviso."
+    await _remember_skip(str(payload.get("fingerprint") or ""))
+    action = payload.get("action") if isinstance(payload.get("action"), dict) else {}
+    kind = str(action.get("type") or "")
+    if kind == "reschedule":
+        from tools.tasks_tool import reschedule_task
+
+        try:
+            result = await reschedule_task(int(action["task_id"]), str(action["due"]))
+        except (KeyError, TypeError, ValueError):
+            return "No pude leer la tarea de ese aviso."
+        if not result.get("ok"):
+            return escape(result.get("error") or "No pude mover la tarea.")
+        task = result.get("task") or {}
+        return (
+            f"Listo. <b>{escape(task.get('title', ''))}</b> "
+            f"quedó para {escape(task.get('display') or '')}."
+        )
+    if kind == "add_task":
+        from tools.tasks_tool import add_task
+
+        result = await add_task(str(action.get("title") or "Tarea"), sync_google_tasks=is_owner())
+        if not result.get("ok"):
+            return escape(result.get("error") or "No pude crear la tarea.")
+        task = result.get("task") or {}
+        return f"La anoté como tarea: <b>{escape(task.get('title', ''))}</b>."
+    if kind == "save_note":
+        from tools.notes_tool import save_note
+
+        result = await save_note(str(action.get("content") or ""), action.get("tags") or "correo")
+        if not result.get("ok"):
+            return escape(result.get("error") or "No pude anotar eso.")
+        return "Quedó anotado."
+    return "Ese aviso no tiene una acción para ejecutar."
+
+
+async def dismiss_watch_action(token: str) -> str:
+    raw = await db.pop_preference(f"watch:{token}")
+    if not raw:
+        return "Ese aviso ya estaba cerrado."
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError:
+        payload = {}
+    await _remember_skip(str(payload.get("fingerprint") or ""))
+    return "Hoy no vuelvo con eso."
 
 
 def _event_keyboard(token: str) -> InlineKeyboardMarkup:
@@ -722,6 +948,164 @@ def _clean(value: object, limit: int) -> str:
     return text
 
 
+def _merge_keyboards(*markups: InlineKeyboardMarkup | None) -> InlineKeyboardMarkup | None:
+    rows: list[list[InlineKeyboardButton]] = []
+    for markup in markups:
+        if markup is None:
+            continue
+        rows.extend(list(row) for row in markup.inline_keyboard)
+    if not rows:
+        return None
+    return InlineKeyboardMarkup(rows)
+
+
+def plan_items(*, overdue: list[dict], today: list[dict], pending: list[dict]) -> list[dict]:
+    chosen: list[dict] = []
+    seen: set[int] = set()
+    buckets = (overdue, today, pending)
+    for index, bucket in enumerate(buckets):
+        for task in sorted(bucket, key=_task_rank):
+            try:
+                task_id = int(task["id"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if task_id in seen:
+                continue
+            if index == 2 and task.get("priority") not in {"alta", "media"}:
+                continue
+            seen.add(task_id)
+            chosen.append({"id": task_id, "title": _clean(task.get("title"), 80)})
+            if len(chosen) == 3:
+                return chosen
+    return chosen
+
+
+def ranked_offers(
+    *,
+    current: datetime,
+    overdue: list[dict],
+    today: list[dict],
+    pending: list[dict],
+    slots: list[dict],
+    emails: list[dict],
+    notes: list[dict],
+) -> list[dict]:
+    """Pasos concretos, del más útil al menos. Cada uno se puede ejecutar con un botón."""
+    offers: list[dict] = []
+    seen: set[str] = set()
+
+    def add(fingerprint: str, text: str, action: dict, urgent: bool = False) -> None:
+        if fingerprint in seen:
+            return
+        seen.add(fingerprint)
+        offers.append(
+            {
+                "fingerprint": fingerprint,
+                "text": text,
+                "urgent": urgent,
+                "action": action,
+            }
+        )
+
+    gap = _next_gap(slots, current)
+    task = _best_task(overdue)
+    if task and task.get("id") is not None:
+        title = _clean(task.get("title"), 80)
+        when = _clean(task.get("display"), 40) or "sin fecha"
+        task_id = int(task["id"])
+        if gap:
+            begin = gap[0].replace(second=0, microsecond=0)
+            due = iso(begin)
+            add(
+                f"task:{task_id}:move:{due}",
+                f"«{title}» está vencida ({when}). El primer hueco libre es {format_range(gap[0], gap[1])}. ¿La muevo ahí?",
+                {"type": "reschedule", "task_id": task_id, "due": due},
+                urgent=_due_within(task, current, 30),
+            )
+        else:
+            due = iso(tomorrow_morning(TOMORROW_MORNING_HOUR, TOMORROW_MORNING_MINUTE))
+            add(
+                f"task:{task_id}:tomorrow:{due[:10]}",
+                f"«{title}» está vencida ({when}) y hoy no queda un hueco de 45 minutos. ¿La paso a mañana a las 09:00?",
+                {"type": "reschedule", "task_id": task_id, "due": due},
+            )
+
+    task = _best_task(today)
+    if task and task.get("id") is not None and (gap or _due_soon(task, current)):
+        title = _clean(task.get("title"), 80)
+        when = _clean(task.get("display"), 40) or "hoy"
+        task_id = int(task["id"])
+        if gap:
+            begin = gap[0].replace(second=0, microsecond=0)
+            due = iso(begin)
+            add(
+                f"task:{task_id}:move:{due}",
+                f"Te queda «{title}» ({when}). Hay un hueco {format_range(gap[0], gap[1])}. ¿La dejo en ese hueco?",
+                {"type": "reschedule", "task_id": task_id, "due": due},
+                urgent=_due_within(task, current, 30),
+            )
+        else:
+            due = iso(tomorrow_morning(TOMORROW_MORNING_HOUR, TOMORROW_MORNING_MINUTE))
+            add(
+                f"task:{task_id}:tomorrow:{due[:10]}",
+                f"«{title}» vence pronto ({when}). ¿La paso a mañana a las 09:00 si no llegás?",
+                {"type": "reschedule", "task_id": task_id, "due": due},
+                urgent=_due_within(task, current, 30),
+            )
+
+    used = {int(item["id"]) for item in overdue + today if item.get("id") is not None}
+    others = [
+        item
+        for item in pending
+        if item.get("id") not in used and item.get("priority") in {"alta", "media"}
+    ]
+    task = _best_task(others)
+    long_gap = _next_gap(slots, current, minimum=60)
+    if task and task.get("id") is not None and long_gap:
+        title = _clean(task.get("title"), 80)
+        when = _clean(task.get("display"), 40) or "sin fecha"
+        task_id = int(task["id"])
+        begin = long_gap[0].replace(second=0, microsecond=0)
+        due = iso(begin)
+        add(
+            f"task:{task_id}:move:{due}",
+            f"Tenés libre {format_range(long_gap[0], long_gap[1])} y «{title}» figura como {when}. ¿La adelanto a ese hueco?",
+            {"type": "reschedule", "task_id": task_id, "due": due},
+        )
+
+    for mail in emails:
+        if mail.get("receipt"):
+            continue
+        sender = _clean(mail.get("from"), 60) or "alguien"
+        subject = _clean(mail.get("subject"), 80)
+        digest = hashlib.sha1(f"{sender}|{subject}".encode("utf-8")).hexdigest()[:12]
+        add(
+            f"mail:{digest}",
+            f"Llegó un correo de {sender}: «{subject}». ¿Lo anoto?",
+            {"type": "save_note", "content": f"Correo de {sender}: {subject}", "tags": "correo"},
+        )
+        break
+
+    for note in notes:
+        created = note.get("created_at")
+        try:
+            stamp = parse_datetime(created) if created else None
+        except ValueError:
+            stamp = None
+        if stamp is None or current - stamp > timedelta(hours=48):
+            continue
+        snippet = _clean(note.get("content"), 140)
+        if len(snippet) < 8 or note.get("id") is None:
+            continue
+        add(
+            f"note:{int(note['id'])}:task",
+            f"Anotaste: «{snippet}». ¿Lo convierto en una tarea?",
+            {"type": "add_task", "title": snippet[:300]},
+        )
+        break
+    return offers
+
+
 def suggestion_text(
     *,
     current: datetime,
@@ -733,61 +1117,27 @@ def suggestion_text(
     notes: list[dict],
 ) -> str:
     """Una propuesta concreta, o vacío si no hay un paso real."""
-    gap = _next_gap(slots, current)
-    gap_label = format_range(gap[0], gap[1]) if gap else ""
-    task = _best_task(overdue)
-    if task:
-        title = _clean(task.get("title"), 80)
-        when = _clean(task.get("display"), 40) or "sin fecha"
-        if gap:
-            return f"«{title}» está vencida ({when}). El primer hueco libre es {gap_label}. ¿La muevo ahí?"
-        return (
-            f"«{title}» está vencida ({when}) y hoy no queda un hueco de 45 minutos. "
-            "¿La paso a mañana a las 09:00?"
-        )
+    offers = ranked_offers(
+        current=current,
+        overdue=overdue,
+        today=today,
+        pending=pending,
+        slots=slots,
+        emails=emails,
+        notes=notes,
+    )
+    return offers[0]["text"] if offers else ""
 
-    task = _best_task(today)
-    if task and (gap or _due_soon(task, current)):
-        title = _clean(task.get("title"), 80)
-        when = _clean(task.get("display"), 40) or "hoy"
-        if gap:
-            return f"Te queda «{title}» ({when}). Hay un hueco {gap_label}. ¿La dejo en ese hueco?"
-        return f"«{title}» vence pronto ({when}). ¿La paso a mañana a las 09:00 si no llegás?"
 
-    seen = {int(item["id"]) for item in overdue + today if item.get("id") is not None}
-    others = [
-        item
-        for item in pending
-        if item.get("id") not in seen and item.get("priority") in {"alta", "media"}
-    ]
-    task = _best_task(others)
-    long_gap = _next_gap(slots, current, minimum=60)
-    if task and long_gap:
-        title = _clean(task.get("title"), 80)
-        when = _clean(task.get("display"), 40) or "sin fecha"
-        label = format_range(long_gap[0], long_gap[1])
-        return f"Tenés libre {label} y «{title}» figura como {when}. ¿La adelanto a ese hueco?"
-
-    plain_mail = [mail for mail in emails if not mail.get("receipt")]
-    if plain_mail:
-        mail = plain_mail[0]
-        sender = _clean(mail.get("from"), 60) or "alguien"
-        subject = _clean(mail.get("subject"), 80)
-        return f"Llegó un correo de {sender}: «{subject}». ¿Lo agendo o lo anoto?"
-
-    for note in notes:
-        created = note.get("created_at")
-        try:
-            stamp = parse_datetime(created) if created else None
-        except ValueError:
-            stamp = None
-        if stamp is None or current - stamp > timedelta(hours=48):
-            continue
-        snippet = _clean(note.get("content"), 140)
-        if len(snippet) < 8:
-            continue
-        return f"Anotaste: «{snippet}». ¿Lo convierto en una tarea?"
-    return ""
+def _due_within(task: dict, current: datetime, minutes: int) -> bool:
+    raw = task.get("due") or task.get("due_datetime")
+    if not raw:
+        return False
+    try:
+        due = parse_datetime(str(raw))
+    except ValueError:
+        return False
+    return timedelta(0) <= due - current <= timedelta(minutes=minutes)
 
 
 def _due_soon(task: dict, current: datetime) -> bool:

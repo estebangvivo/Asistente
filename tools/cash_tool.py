@@ -71,8 +71,179 @@ SPECS: list[dict[str, Any]] = [
                     "type": "string",
                     "description": "Código o nombre de la obra, solo si el usuario la nombró.",
                 },
+                "budget_item": {
+                    "type": "string",
+                    "description": "Código o descripción de la partida, solo si el usuario la eligió.",
+                },
             },
             "required": ["direction", "amount", "description"],
+        },
+    },
+    {
+        "name": "create_obra",
+        "description": (
+            "Crea una obra en SimpleObra. Si el usuario pidió cargar una obra y no dio código ni nombre, "
+            "llámala igual con lo que haya: la API responde missing y con eso se pregunta. "
+            "No inventes código ni nombre. No digas que se creó salvo que saved sea true y venga project.id."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "code": {"type": "string"},
+                "name": {"type": "string"},
+                "client": {"type": "string", "description": "Cliente, solo si lo dijo."},
+                "city": {"type": "string"},
+                "address": {"type": "string"},
+                "description": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "update_obra",
+        "description": (
+            "Edita una obra. project es el código, el nombre o el id. "
+            "Mandá solo los campos que cambian. No digas que se editó si saved no es true."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string"},
+                "code": {"type": "string"},
+                "name": {"type": "string"},
+                "client": {"type": "string"},
+                "city": {"type": "string"},
+                "address": {"type": "string"},
+                "description": {"type": "string"},
+            },
+            "required": ["project"],
+        },
+    },
+    {
+        "name": "list_clients",
+        "description": "Busca clientes de SimpleObra. q es el texto, vacío si piden el listado.",
+        "parameters": {
+            "type": "object",
+            "properties": {"q": {"type": "string"}},
+        },
+    },
+    {
+        "name": "save_client",
+        "description": (
+            "Crea o edita un cliente. Sin id crea; con id edita y mandá solo el dato que cambia. "
+            "No inventes CUIT ni teléfono. Si falta algo, la API trae missing: preguntá solo eso."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string"},
+                "name": {"type": "string"},
+                "tax_id": {"type": "string", "description": "CUIT, solo si lo dijo."},
+                "phone": {"type": "string"},
+                "email": {"type": "string"},
+                "address": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "list_suppliers",
+        "description": "Busca proveedores de SimpleObra. q es el texto, vacío si piden el listado.",
+        "parameters": {
+            "type": "object",
+            "properties": {"q": {"type": "string"}},
+        },
+    },
+    {
+        "name": "save_supplier",
+        "description": (
+            "Crea o edita un proveedor. Sin id crea; con id edita y mandá solo el dato que cambia. "
+            "No inventes CUIT ni teléfono. Si falta algo, la API trae missing: preguntá solo eso."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string"},
+                "name": {"type": "string"},
+                "tax_id": {"type": "string"},
+                "phone": {"type": "string"},
+                "email": {"type": "string"},
+                "address": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "list_budget_items",
+        "description": "Lista las partidas del presupuesto de una obra. project es código o nombre.",
+        "parameters": {
+            "type": "object",
+            "properties": {"project": {"type": "string"}},
+            "required": ["project"],
+        },
+    },
+    {
+        "name": "create_budget",
+        "description": (
+            "Carga el presupuesto de una obra. items es la lista con code, description, quantity, unit y unitCost. "
+            "No inventes códigos ni montos. No digas que quedó cargado si no viene budget.budgetId."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string"},
+                "items": {"type": "array", "items": {"type": "object"}},
+            },
+            "required": ["project", "items"],
+        },
+    },
+    {
+        "name": "create_certification",
+        "description": (
+            "Crea una certificación en borrador. period_start y period_end son AAAA-MM-DD. "
+            "lines lleva budgetItem (código o descripción) y currentPct, el porcentaje acumulado de 0 a 100. "
+            "No inventes porcentajes. No digas que quedó si no viene certification.id."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string"},
+                "period_start": {"type": "string"},
+                "period_end": {"type": "string"},
+                "lines": {"type": "array", "items": {"type": "object"}},
+            },
+            "required": ["project", "period_start", "period_end", "lines"],
+        },
+    },
+    {
+        "name": "upload_purchase_invoice",
+        "description": (
+            "Manda la foto o el PDF de una factura de compra a SimpleObra. Queda en borrador. "
+            "project es la obra si la nombró. Usá el archivo que acaba de mandar. "
+            "Contá número, proveedor y total solo si saved es true e invoice.id vino."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {"project": {"type": "string"}},
+        },
+    },
+    {
+        "name": "upload_check_receipt",
+        "description": (
+            "Manda la foto de un cheque a SimpleObra, con los datos que ya se sepan: "
+            "project, client, amount, check_number, check_bank, check_due_date (AAAA-MM-DD) y budget_item. "
+            "Si la respuesta trae missing y read, preguntá solo esos datos y volvé a llamarla: la foto se reenvía. "
+            "No inventes número de cheque, banco, monto ni vencimiento. "
+            "No digas que el recibo quedó cargado hasta saved true y receipt.id."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string"},
+                "client": {"type": "string"},
+                "amount": {"type": "number"},
+                "check_number": {"type": "string"},
+                "check_bank": {"type": "string"},
+                "check_due_date": {"type": "string"},
+                "budget_item": {"type": "string"},
+            },
         },
     },
     {
@@ -367,8 +538,9 @@ def _request(
         if not message:
             message = f"SimpleObra respondió {status}."
         result: dict[str, Any] = {"ok": False, "error": message, "status": status}
-        if isinstance(parsed.get("projects"), list):
-            result["projects"] = parsed["projects"]
+        for key in ("missing", "projects", "parties", "budgetItems", "read"):
+            if key in parsed:
+                result[key] = parsed[key]
         return result
     if parsed.get("ok") is False:
         return parsed
@@ -759,6 +931,7 @@ async def add_cash_movement(
     amount: object,
     description: object,
     project: object = None,
+    budget_item: object = None,
 ) -> dict[str, Any]:
     token = await _bearer()
     missing = _missing(token)
@@ -804,6 +977,10 @@ async def add_cash_movement(
     }
     if obra:
         action["project"] = obra
+    partida = _text(budget_item)
+    if partida:
+        action["budget_item"] = partida
+        preview += f"\nPartida: {html.escape(partida)}."
     return {
         "ok": True,
         "executed": False,
@@ -824,6 +1001,7 @@ async def perform_cash_movement(
     amount: object,
     description: object,
     project: object = None,
+    budget_item: object = None,
 ) -> dict[str, Any]:
     token = await _bearer()
     missing = _missing(token)
@@ -848,9 +1026,15 @@ async def perform_cash_movement(
     }
     if obra:
         body["project"] = obra
+    partida = _text(budget_item)
+    if partida:
+        body["budgetItem"] = partida
     result = await asyncio.to_thread(
         _request, "POST", "/api/jarvis/cash-movements", body, token, await _base_url()
     )
+    if result.get("status") == 409:
+        interpreted = _interpret(result, "movement", "id", "el movimiento")
+        return interpreted
     error = str(result.get("error") or "")
     if "INCOME" in error or "EXPENSE" in error:
         result = {**result, "ok": False, "error": "No se guardó el movimiento. Escribí confirmar para reintentar."}
@@ -868,4 +1052,467 @@ async def perform_cash_movement(
     if obra:
         result["project"] = obra
     logger.info("Movimiento de caja anotado (%s)", kind)
+    return result
+
+
+_uploads: dict[int, tuple[bytes, str]] = {}
+
+
+def remember_upload(user_id: int, data: bytes, mime: str) -> None:
+    if mime.startswith("image/") or mime == "application/pdf":
+        _uploads[user_id] = (data, mime)
+
+
+def _text(value: object, limit: int = 200) -> str:
+    return " ".join(str(value or "").split())[:limit]
+
+
+def _optional(body: dict[str, Any], key: str, value: object) -> None:
+    text = _text(value)
+    if text:
+        body[key] = text
+
+
+def _iso_date(value: object) -> str:
+    text = str(value or "").strip()
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+        return text
+    if re.fullmatch(r"\d{2}-\d{2}-\d{4}", text):
+        day, month, year = text.split("-")
+        return f"{year}-{month}-{day}"
+    raise ValueError("La fecha tiene que ser AAAA-MM-DD.")
+
+
+def _nested_id(payload: dict[str, Any], parent: str, field: str) -> str:
+    node = payload.get(parent)
+    if isinstance(node, dict) and node.get(field) not in (None, ""):
+        return str(node[field]).strip()
+    return ""
+
+
+def _choice_lines(items: object, keys: tuple[str, ...]) -> list[str]:
+    lines: list[str] = []
+    if not isinstance(items, list):
+        return lines
+    for item in items:
+        if isinstance(item, str) and item.strip():
+            lines.append(item.strip())
+            continue
+        if not isinstance(item, dict):
+            continue
+        parts = [str(item.get(key)).strip() for key in keys if str(item.get(key) or "").strip()]
+        if parts:
+            lines.append(" · ".join(parts))
+    return lines
+
+
+def _interpret(payload: dict[str, Any], parent: str, field: str, label: str) -> dict[str, Any]:
+    """Solo saved cuando ok es true y vino el id del registro."""
+    status = payload.get("status")
+    if status == 400 and payload.get("missing"):
+        missing = payload.get("missing")
+        names = missing if isinstance(missing, list) else [missing]
+        asked = ", ".join(str(item) for item in names if str(item).strip())
+        summary = f"Falta: {asked}." if asked else "Faltan datos."
+        read = payload.get("read")
+        if isinstance(read, dict) and read:
+            summary += " Leí: " + json.dumps(read, ensure_ascii=False)[:500]
+        return {
+            "ok": False,
+            "saved": False,
+            "missing": missing,
+            "read": read,
+            "error": "Preguntá únicamente esos datos y volvé a llamar. No inventes código, montos ni números de cheque.",
+            "summary": summary,
+        }
+    if status == 409 and any(payload.get(key) for key in ("projects", "parties", "budgetItems")):
+        lines = ["Hay más de una opción. Mostrá la lista y esperá cuál elige. No elijas una."]
+        for title, key, fields in (
+            ("Obras", "projects", ("code", "name")),
+            ("Personas", "parties", ("name", "taxId", "code")),
+            ("Partidas", "budgetItems", ("code", "description")),
+        ):
+            found = _choice_lines(payload.get(key), fields)
+            if found:
+                lines.append(title + ":")
+                lines.extend(f"• {line}" for line in found)
+        return {
+            "ok": False,
+            "saved": False,
+            "ambiguous": True,
+            "projects": payload.get("projects"),
+            "parties": payload.get("parties"),
+            "budgetItems": payload.get("budgetItems"),
+            "error": lines[0],
+            "summary": "\n".join(lines),
+        }
+    record_id = _nested_id(payload, parent, field)
+    if payload.get("ok") and record_id:
+        return {
+            "ok": True,
+            "saved": True,
+            "id": record_id,
+            "record": payload.get(parent),
+            "summary": f"Guardé {label}. Id {record_id}.",
+        }
+    if not payload.get("ok"):
+        return {**payload, "saved": False}
+    return {"ok": False, "saved": False, "error": f"No se guardó {label}. No vino el id."}
+
+
+async def _call(method: str, path: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+    token = await _bearer()
+    missing = _missing(token)
+    if missing:
+        return {"ok": False, "error": missing}
+    return await asyncio.to_thread(_request, method, path, body, token, await _base_url())
+
+
+def _party_body(name: object, tax_id: object, phone: object, email: object, address: object) -> dict[str, Any]:
+    body: dict[str, Any] = {}
+    _optional(body, "name", name)
+    _optional(body, "taxId", tax_id)
+    _optional(body, "phone", phone)
+    _optional(body, "email", email)
+    _optional(body, "address", address)
+    return body
+
+
+async def create_obra(
+    code: object = None,
+    name: object = None,
+    client: object = None,
+    city: object = None,
+    address: object = None,
+    description: object = None,
+) -> dict[str, Any]:
+    body: dict[str, Any] = {}
+    _optional(body, "code", code)
+    _optional(body, "name", name)
+    _optional(body, "client", client)
+    _optional(body, "city", city)
+    _optional(body, "address", address)
+    _optional(body, "description", description)
+    payload = await _call("POST", "/api/jarvis/projects", body)
+    result = _interpret(payload, "project", "id", "la obra")
+    project = result.get("record") if isinstance(result.get("record"), dict) else {}
+    if result.get("saved"):
+        bits = [str(project.get("code") or "").strip(), str(project.get("name") or "").strip()]
+        label = " · ".join(bit for bit in bits if bit)
+        result["summary"] = f"Guardé la obra {label}. Id {result['id']}." if label else result["summary"]
+    return result
+
+
+async def update_obra(
+    project: object,
+    code: object = None,
+    name: object = None,
+    client: object = None,
+    city: object = None,
+    address: object = None,
+    description: object = None,
+) -> dict[str, Any]:
+    body: dict[str, Any] = {}
+    text = _text(project)
+    if text:
+        body["project"] = text
+    _optional(body, "code", code)
+    _optional(body, "name", name)
+    _optional(body, "client", client)
+    _optional(body, "city", city)
+    _optional(body, "address", address)
+    _optional(body, "description", description)
+    payload = await _call("PATCH", "/api/jarvis/projects", body)
+    return _interpret(payload, "project", "id", "la obra")
+
+
+async def _list_parties(path: str, q: object) -> dict[str, Any]:
+    query = urllib.parse.urlencode({"q": _text(q, 120)})
+    payload = await _call("GET", f"{path}?{query}", None)
+    if not payload.get("ok"):
+        return payload
+    raw = payload.get("clients") or payload.get("suppliers") or payload.get("items") or []
+    rows = [item for item in raw if isinstance(item, dict)] if isinstance(raw, list) else []
+    lines = []
+    for item in rows:
+        bits = [str(item.get("name") or "").strip(), str(item.get("taxId") or "").strip()]
+        line = " · ".join(bit for bit in bits if bit)
+        if line:
+            lines.append(line)
+    return {"ok": True, "count": len(rows), "items": rows, "summary": "\n".join(lines) or "No hay resultados."}
+
+
+async def list_clients(q: object = "") -> dict[str, Any]:
+    return await _list_parties("/api/jarvis/clients", q)
+
+
+async def list_suppliers(q: object = "") -> dict[str, Any]:
+    return await _list_parties("/api/jarvis/suppliers", q)
+
+
+async def _save_party(
+    path: str,
+    label: str,
+    id_value: object,
+    name: object,
+    tax_id: object,
+    phone: object,
+    email: object,
+    address: object,
+) -> dict[str, Any]:
+    body = _party_body(name, tax_id, phone, email, address)
+    party_id = _text(id_value)
+    if party_id:
+        body["id"] = party_id
+        payload = await _call("PATCH", path, body)
+    else:
+        payload = await _call("POST", path, body)
+    parent = "client" if path.endswith("clients") else "supplier"
+    return _interpret(payload, parent, "id", label)
+
+
+async def save_client(
+    name: object = None,
+    tax_id: object = None,
+    phone: object = None,
+    email: object = None,
+    address: object = None,
+    id: object = None,
+) -> dict[str, Any]:
+    return await _save_party("/api/jarvis/clients", "el cliente", id, name, tax_id, phone, email, address)
+
+
+async def save_supplier(
+    name: object = None,
+    tax_id: object = None,
+    phone: object = None,
+    email: object = None,
+    address: object = None,
+    id: object = None,
+) -> dict[str, Any]:
+    return await _save_party("/api/jarvis/suppliers", "el proveedor", id, name, tax_id, phone, email, address)
+
+
+async def list_budget_items(project: object) -> dict[str, Any]:
+    query = urllib.parse.urlencode({"project": _text(project)})
+    payload = await _call("GET", f"/api/jarvis/budget-items?{query}", None)
+    if payload.get("status") == 409:
+        return _interpret(payload, "budget", "budgetId", "el presupuesto")
+    if not payload.get("ok"):
+        return payload
+    raw = payload.get("budgetItems") or payload.get("items") or []
+    rows = [item for item in raw if isinstance(item, dict)] if isinstance(raw, list) else []
+    lines = _choice_lines(rows, ("code", "description"))
+    return {"ok": True, "count": len(rows), "budgetItems": rows, "summary": "\n".join(lines) or "No hay partidas."}
+
+
+async def create_budget(project: object, items: object) -> dict[str, Any]:
+    clean_items: list[dict[str, Any]] = []
+    if isinstance(items, list):
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            row: dict[str, Any] = {}
+            _optional(row, "code", item.get("code"))
+            _optional(row, "description", item.get("description"))
+            _optional(row, "unit", item.get("unit"))
+            if item.get("quantity") not in (None, ""):
+                row["quantity"] = item.get("quantity")
+            if item.get("unitCost") not in (None, ""):
+                row["unitCost"] = item.get("unitCost")
+            if row:
+                clean_items.append(row)
+    payload = await _call(
+        "POST",
+        "/api/jarvis/budgets",
+        {"project": _text(project), "items": clean_items},
+    )
+    return _interpret(payload, "budget", "budgetId", "el presupuesto")
+
+
+async def create_certification(
+    project: object,
+    period_start: object,
+    period_end: object,
+    lines: object,
+) -> dict[str, Any]:
+    try:
+        start = _iso_date(period_start)
+        end = _iso_date(period_end)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    clean_lines: list[dict[str, Any]] = []
+    if isinstance(lines, list):
+        for item in lines:
+            if not isinstance(item, dict):
+                continue
+            row: dict[str, Any] = {}
+            _optional(row, "budgetItem", item.get("budgetItem") or item.get("budget_item"))
+            pct = item.get("currentPct", item.get("current_pct"))
+            if pct not in (None, ""):
+                try:
+                    number = float(pct)
+                except (TypeError, ValueError):
+                    return {"ok": False, "error": "El porcentaje acumulado tiene que ser un número de 0 a 100."}
+                if number < 0 or number > 100:
+                    return {"ok": False, "error": "El porcentaje acumulado va de 0 a 100."}
+                row["currentPct"] = number
+            if row:
+                clean_lines.append(row)
+    payload = await _call(
+        "POST",
+        "/api/jarvis/certifications",
+        {"project": _text(project), "periodStart": start, "periodEnd": end, "lines": clean_lines},
+    )
+    result = _interpret(payload, "certification", "id", "la certificación")
+    if result.get("saved"):
+        result["summary"] = f"Guardé la certificación en borrador. Id {result['id']}."
+    return result
+
+
+def _file_for(user_id: int) -> tuple[bytes, str] | None:
+    return _uploads.get(user_id)
+
+
+def _multipart(
+    path: str,
+    fields: dict[str, str],
+    file_bytes: bytes,
+    mime: str,
+    token: str,
+    base_url: str,
+) -> dict[str, Any]:
+    boundary = "jarvisSimpleObra7f3a"
+    filename = "comprobante.pdf" if mime == "application/pdf" else "comprobante.jpg"
+    chunks: list[bytes] = []
+    for key, value in fields.items():
+        chunks.append(
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"{key}\"\r\n\r\n{value}\r\n".encode("utf-8")
+        )
+    chunks.append(
+        (
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\n"
+            f"Content-Type: {mime}\r\n\r\n"
+        ).encode("utf-8")
+    )
+    chunks.append(file_bytes)
+    chunks.append(f"\r\n--{boundary}--\r\n".encode("utf-8"))
+    root = (base_url or settings.simpleobra_url).rstrip("/")
+    request = urllib.request.Request(
+        root + path,
+        data=b"".join(chunks),
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/json",
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+            "User-Agent": "jarvis-personal",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=40) as response:
+            raw = response.read().decode("utf-8")
+            status = response.status
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", "replace")
+        status = exc.code
+    except Exception as exc:
+        logger.warning("SimpleObra multipart %s no respondió: %s", path, type(exc).__name__)
+        return {"ok": False, "error": "No pude llegar a SimpleObra. Probá de nuevo en un momento."}
+    try:
+        parsed = json.loads(raw) if raw.strip() else {}
+    except json.JSONDecodeError:
+        parsed = {}
+    if not isinstance(parsed, dict):
+        parsed = {}
+    if status == 401:
+        return {"ok": False, "status": 401, "error": "SimpleObra respondió que el token no está autorizado."}
+    if status >= 400:
+        message = str(parsed.get("error") or parsed.get("message") or f"SimpleObra respondió {status}.").strip()
+        result: dict[str, Any] = {"ok": False, "error": message, "status": status}
+        for key in ("missing", "projects", "parties", "budgetItems", "read"):
+            if key in parsed:
+                result[key] = parsed[key]
+        return result
+    if parsed.get("ok") is False:
+        return parsed
+    parsed["ok"] = True
+    return parsed
+
+
+async def _upload(path: str, fields: dict[str, str]) -> dict[str, Any]:
+    from tenant import current_user_id
+
+    token = await _bearer()
+    missing = _missing(token)
+    if missing:
+        return {"ok": False, "error": missing}
+    stored = _file_for(current_user_id())
+    if stored is None:
+        return {"ok": False, "error": "No tengo la foto o el PDF. Pedile que lo mande de nuevo."}
+    data, mime = stored
+    return await asyncio.to_thread(_multipart, path, fields, data, mime, token, await _base_url())
+
+
+def _invoice_summary(payload: dict[str, Any], record_id: str) -> str:
+    invoice = payload.get("invoice") if isinstance(payload.get("invoice"), dict) else {}
+    number = str(invoice.get("number") or invoice.get("invoiceNumber") or "").strip()
+    supplier = invoice.get("supplierName") or invoice.get("supplier") or invoice.get("provider")
+    if isinstance(supplier, dict):
+        supplier = supplier.get("name")
+    total = invoice.get("total") or invoice.get("amount")
+    bits = ["Factura en borrador."]
+    if number:
+        bits.append(f"Número {number}.")
+    if supplier:
+        bits.append(f"Proveedor {supplier}.")
+    if isinstance(total, (int, float)) and not isinstance(total, bool):
+        bits.append(f"Total {format_money(float(total), 'ARS')}.")
+    elif total:
+        bits.append(f"Total {total}.")
+    bits.append(f"Id {record_id}.")
+    return " ".join(bits)
+
+
+async def upload_purchase_invoice(project: object = None) -> dict[str, Any]:
+    fields: dict[str, str] = {}
+    obra = _text(project)
+    if obra:
+        fields["project"] = obra
+    payload = await _upload("/api/jarvis/purchase-invoices", fields)
+    result = _interpret(payload, "invoice", "id", "la factura")
+    if result.get("saved"):
+        result["summary"] = _invoice_summary(payload, str(result["id"]))
+    return result
+
+
+async def upload_check_receipt(
+    project: object = None,
+    client: object = None,
+    amount: object = None,
+    check_number: object = None,
+    check_bank: object = None,
+    check_due_date: object = None,
+    budget_item: object = None,
+) -> dict[str, Any]:
+    fields: dict[str, str] = {}
+    _optional(fields, "project", project)
+    _optional(fields, "client", client)
+    _optional(fields, "checkNumber", check_number)
+    _optional(fields, "checkBank", check_bank)
+    _optional(fields, "budgetItem", budget_item)
+    if amount not in (None, ""):
+        try:
+            fields["amount"] = str(_amount(amount))
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+    if _text(check_due_date):
+        try:
+            fields["checkDueDate"] = _iso_date(check_due_date)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+    payload = await _upload("/api/jarvis/check-receipts", fields)
+    result = _interpret(payload, "receipt", "id", "el recibo del cheque")
+    if result.get("saved"):
+        result["summary"] = f"Guardé el recibo del cheque. Id {result['id']}."
     return result

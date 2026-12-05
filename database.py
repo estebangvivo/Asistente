@@ -885,7 +885,10 @@ class Database:
         await self.execute(
             """
             DELETE FROM user_preferences
-            WHERE (key LIKE 'cb:%' OR key LIKE 'pending:%')
+            WHERE (
+                key LIKE 'cb:%' OR key LIKE 'pending:%' OR key LIKE 'watch:%'
+                OR key LIKE 'skip:%' OR key LIKE 'plan:%'
+            )
               AND updated_at < ?
             """,
             (cutoff,),

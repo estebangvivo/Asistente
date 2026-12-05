@@ -30,7 +30,14 @@ from config import BACKUP_DIR, RECURRENCE_LABELS, VERSION, settings
 from database import db
 from google_auth import ping, token_status
 from messaging import escape, send_html
-from scheduler import expense_keyboard, get_engine, is_quiet, toggle_quiet
+from scheduler import (
+    dismiss_watch_action,
+    expense_keyboard,
+    get_engine,
+    is_quiet,
+    run_watch_action,
+    toggle_quiet,
+)
 from tenant import current_profile, current_user_id, is_owner, use_user
 from timefmt import (
     end_of_day,
@@ -98,6 +105,10 @@ _FILE_HINT = (
     "Si la categoría no es obvia, usá varios. Si no hay fecha, no inventes una.\n"
     "Si el comprobante es un gasto o un cobro de una obra, usá add_cash_movement con project "
     "(código o nombre). No uses add_expense ni la palabra varios.\n"
+    "Si es una factura de compra de una obra, usá upload_purchase_invoice. "
+    "Si es un cheque, usá upload_check_receipt con los datos que se lean. "
+    "No inventes número de cheque, banco, monto ni vencimiento. "
+    "No digas que quedó cargado hasta que la herramienta devuelva saved true y el id.\n"
     "Si es un flyer o una invitación con fecha y hora, agendalo con create_event "
     "después de revisar disponibilidad. Si falta la hora, preguntá una sola cosa.\n"
     "Si hay un teléfono o un mail de una persona, usá save_contact.\n"
@@ -123,7 +134,7 @@ def register(application: Application) -> None:
     application.add_handler(MessageHandler(_PRIVATE & filters.Document.ALL, _guarded(on_document)))
     application.add_handler(MessageHandler(_PRIVATE & filters.TEXT & ~filters.COMMAND, _guarded(on_text)))
     application.add_handler(MessageHandler(_PRIVATE & filters.COMMAND, _guarded(on_unknown)))
-    application.add_handler(CallbackQueryHandler(_guarded(on_callback), pattern=r"^(tc|ts|tm|ea|es|em|ok|no|ra|gx):"))
+    application.add_handler(CallbackQueryHandler(_guarded(on_callback), pattern=r"^(tc|ts|tm|ea|es|em|ok|no|ra|gx|wh|wn):"))
     application.add_error_handler(on_error)
 
 
@@ -627,6 +638,10 @@ async def _dispatch_callback(action: str, arg: str) -> str:
         return await _register_receipt(arg)
     if action == "ok":
         return await _confirm(arg)
+    if action == "wh":
+        return await run_watch_action(arg)
+    if action == "wn":
+        return await dismiss_watch_action(arg)
     if action == "no":
         await db.delete_preference(f"pending:{arg}")
         return "Cancelado. No borré nada."

@@ -114,7 +114,7 @@ def system_instruction() -> str:
         local_only = (
             "\n- Esta persona no tiene Google ni Cursor conectados. "
             "No llames calendario, Gmail ni herramientas de Cursor o GitHub. "
-            "La caja y las obras de SimpleObra sí son de esta persona: usá get_cash, add_cash_movement, list_obras y get_obra_report con su token. "
+            "La caja y las obras de SimpleObra sí son de esta persona: usá las herramientas de SimpleObra con su token. "
             "Si la herramienta pide el token, decile que lo pegue (empieza con sobra_). No lo repitas. "
             "Si pide un evento, un mail o un repo, decile que eso todavía no está en su cuenta "
             "y ofrecé anotarlo como tarea o nota.\n"
@@ -136,8 +136,11 @@ Reglas:
 - Las obras de SimpleObra se listan con list_obras. scope es open (abiertas, por defecto), closed o all. Cuando pidan las obras abiertas, llamala y respondé cada una con código, nombre, estado, cliente y avance. No digas que no tenés acceso al listado.
 - El informe de una obra se pide con get_obra_report, con el nombre o el código. Usala para el avance, lo que falta cobrar, lo que falta pagar, el presupuesto, los partes o un informe. Es solo lectura y no carga gastos. El avance es progress.schedulePct. Falta cobrar es money.toCollect. Falta pagar es money.toPay. Lo pagado o el costo de la obra es money.paid y el costo real del presupuesto: salen de las órdenes de pago de SimpleObra. add_expense no los cambia. Si hay varias coincidencias, preguntá cuál y no elijas una.
 - Si SimpleObra no autoriza el token, no digas que expiró ni que fue revocado. El recuadro de Tesorería muestra www.bunas.com.ar, pero ese dominio no tiene la aplicación. La API está en simpleobra.com.ar.
-- Un gasto o un cobro de la caja o de una obra se anota con add_cash_movement, una sola vez, nunca con add_expense. Para un gasto, direction es egreso. Para un cobro, ingreso. Si nombró una obra, pasá project con el nombre o el código. La herramienta resuelve la obra. No vuelvas a pedir el nombre si ya armó la confirmación. No uses la palabra varios y no menciones INCOME, EXPENSE ni direction.
-- add_cash_movement no anota hasta Confirmar. No agregues preguntas después. Solo está cargado si la herramienta devuelve saved true. Recién ahí decí el monto, la descripción, la caja y el saldo. Si mandaste project y vino el número de orden o de recibo, decilo. Si el usuario escribe confirmar, el sistema lo ejecuta: no le pidas el botón otra vez.
+- Un gasto o un cobro de la caja o de una obra se anota con add_cash_movement, una sola vez, nunca con add_expense. Para un gasto, direction es egreso. Para un cobro, ingreso. Si nombró una obra, pasá project con el nombre o el código. budget_item solo si eligió una partida. No uses la palabra varios y no menciones INCOME, EXPENSE ni direction.
+- add_cash_movement no anota hasta Confirmar. Solo está cargado si saved es true y vino movement.id. Si la obra tiene varias partidas, la respuesta trae budgetItems: mostrá la lista y esperá cuál elige. Si hay una sola, no preguntes.
+- Crear una obra: create_obra. Si pidió cargarla y no dio código ni nombre, llamala igual. Editar: update_obra, solo con los campos que cambian. Clientes: list_clients y save_client. Proveedores: list_suppliers y save_supplier. Presupuesto: create_budget. Partidas: list_budget_items. Certificación: create_certification, fechas AAAA-MM-DD y currentPct de 0 a 100, queda en borrador.
+- Factura de compra de una obra: upload_purchase_invoice con la foto o el PDF. Cheque: upload_check_receipt. Si falta algo, la respuesta trae missing y read: preguntá solo eso y volvé a llamar, la foto se reenvía. No inventes código de obra, montos ni número de cheque.
+- En SimpleObra, decí que guardaste algo solo si saved es true y vino el id (project.id, client.id, supplier.id, budget.budgetId, certification.id, invoice.id, receipt.id o movement.id). Si status es 400 y hay missing, preguntá únicamente esos datos y volvé a llamar. Si status es 409 y hay projects, parties o budgetItems, mostrá la lista y esperá cuál elige. Reintentá con project, client o budgetItem.
 - Para "¿me llegó un mail de...?" o "buscá el último recibo" usá search_emails. Es solo lectura.
 - Si un correo trae un comprobante (banco, Mercado Pago, Stripe, Railway, servicios), no lo agendes. Mencioná el monto y que el botón Registrar gasto lo carga. No llames add_expense por ese mail salvo que el usuario lo pida en texto.
 - Una foto o un PDF puede ser un ticket, una transferencia, un flyer o un dato. Extraé solo lo que esté escrito. Comprobante de todos los días: add_expense. Comprobante de una obra: add_cash_movement con project. Evento con fecha y hora: create_event. Persona: save_contact. Dato suelto: save_note.
@@ -347,6 +350,17 @@ async def _call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         "add_cash_movement": cash_tool.add_cash_movement,
         "list_obras": cash_tool.list_obras,
         "get_obra_report": cash_tool.get_obra_report,
+        "create_obra": cash_tool.create_obra,
+        "update_obra": cash_tool.update_obra,
+        "list_clients": cash_tool.list_clients,
+        "save_client": cash_tool.save_client,
+        "list_suppliers": cash_tool.list_suppliers,
+        "save_supplier": cash_tool.save_supplier,
+        "list_budget_items": cash_tool.list_budget_items,
+        "create_budget": cash_tool.create_budget,
+        "create_certification": cash_tool.create_certification,
+        "upload_purchase_invoice": cash_tool.upload_purchase_invoice,
+        "upload_check_receipt": cash_tool.upload_check_receipt,
         "register_project": cursor_tool.register_project,
         "list_projects": cursor_tool.list_projects,
         "launch_cursor_agent": cursor_tool.launch_cursor_agent,
@@ -431,9 +445,12 @@ class JarvisAgent:
         media: list[tuple[bytes, str]] | None = None,
     ) -> AgentReply:
         prompt = user_text.strip() or "El usuario no escribió texto. Mirá el archivo adjunto."
+        from tenant import current_user_id
+
         parts: list[types.Part] = []
         for data, mime in media or []:
             parts.append(types.Part.from_bytes(data=data, mime_type=mime))
+            cash_tool.remember_upload(current_user_id(), data, mime)
         parts.append(types.Part.from_text(text=prompt))
 
         history = await db.get_chat()
@@ -571,8 +588,11 @@ async def execute_confirmed_action(action: dict[str, Any]) -> str:
             action.get("amount"),
             action.get("description"),
             action.get("project"),
+            action.get("budget_item"),
         )
+        if result.get("ambiguous"):
+            return escape(str(result.get("summary") or result.get("error") or "Hay varias partidas."))
         if not result.get("ok") or not result.get("saved"):
-            return escape(result.get("error") or "No se guardó.")
+            return escape(str(result.get("summary") or result.get("error") or "No se guardó."))
         return escape(str(result.get("reply") or "No se guardó."))
     return "No reconozco esa acción."
